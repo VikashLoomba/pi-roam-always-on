@@ -5,7 +5,8 @@ import { type FSWatcher, watch } from "node:fs";
 import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
-import type { Computer, RemotePi, Setup } from "./contract.ts";
+import { AgentHub, type AgentPresence } from "./agent-tunnel.ts";
+import type { Computer, MachineLinkState, RemotePi, Setup } from "./contract.ts";
 import { fields } from "./lines.ts";
 import { type Pairing, pairingCode, pairingOf } from "./pairing.ts";
 import { type LinkState, Remote } from "./remote.ts";
@@ -23,6 +24,7 @@ export type WantedRemote = {
 	readonly name: string;
 	readonly port: number;
 	readonly secret: string;
+	readonly shareMachine: boolean;
 };
 export type WantedClient = { readonly key: string; readonly hash: string };
 export type Wanted = { readonly remotes: readonly WantedRemote[]; readonly clients: readonly WantedClient[] };
@@ -30,14 +32,26 @@ export type Wanted = { readonly remotes: readonly WantedRemote[]; readonly clien
 export type Shown = {
 	readonly computer: Computer;
 	readonly links: Readonly<Record<string, LinkState>>;
+	readonly machineLinks: Readonly<Record<string, MachineLinkState>>;
+	readonly versions: Readonly<Record<string, string | null>>;
+	readonly online: readonly string[];
 	readonly setup: Setup;
 };
-export const NOTHING_SHOWN: Shown = { computer: { kind: "starting" }, links: {}, setup: { kind: "idle" } };
+export const NOTHING_SHOWN: Shown = {
+	computer: { kind: "starting" },
+	links: {},
+	machineLinks: {},
+	versions: {},
+	online: [],
+	setup: { kind: "idle" },
+};
 
 export type LinksOptions = {
 	readonly dataDir: string;
 	readonly port: () => number | undefined;
+	readonly daemon: () => string | undefined;
 	readonly show: (shown: Shown) => void;
+	readonly onPresence?: (key: string, presence: AgentPresence) => void;
 	/** A remote's pairing, from the Pi's secrets. */
 	readonly pairing: (remote: WantedRemote) => Promise<Pairing>;
 	/** Lets a client in, with a new token. */
@@ -47,17 +61,21 @@ export type LinksOptions = {
 };
 
 type Running = { readonly made: string; close(): Promise<void> };
+type RunningRemote = Running & { setShareMachine(share: boolean): Promise<void>; updatePlugin(): Promise<void> };
 type Tools = { readonly tailcat: string; readonly key: string; readonly keyFile: string };
 
 export class Links {
 	readonly #options: LinksOptions;
 	readonly #dir: string;
 	#shown = NOTHING_SHOWN;
-	readonly #remotes = new Map<string, Running>();
+	readonly #remotes = new Map<string, RunningRemote>();
 	#share: Running | undefined;
+	#hub: AgentHub | undefined;
+	#agentSocket: string | undefined;
 	#line: Promise<void> = Promise.resolve();
 	#tools: Promise<Tools> | undefined;
 	#setup: AbortController | undefined;
+	#closing = new AbortController();
 	#target: Target | undefined;
 	#keys: HostKeys | undefined;
 	#watcher: FSWatcher | undefined;
@@ -68,9 +86,22 @@ export class Links {
 		this.#dir = join(options.dataDir, "always-on");
 	}
 
+	get hub(): AgentHub | undefined {
+		return this.#hub;
+	}
+
 	async open(): Promise<void> {
 		await mkdir(this.#dir, { recursive: true, mode: 0o700 });
 		await chmod(this.#dir, 0o700);
+		this.#agentSocket = join(this.#dir, "agent.sock");
+		this.#hub = await AgentHub.open({
+			listen: this.#agentSocket,
+			onPresence: (key, presence) => {
+				if (this.#closed) return;
+				this.#show({ online: this.#hub?.onlineKeys() ?? [] });
+				this.#options.onPresence?.(key, presence);
+			},
+		});
 		this.#watcher = watch(this.#dir, (_event, file) => {
 			if (file === null || file === "pair-request.json") this.#request();
 		});
@@ -80,10 +111,20 @@ export class Links {
 
 	async close(): Promise<void> {
 		this.#closed = true;
+		this.#closing.abort();
 		this.#watcher?.close();
 		this.#setup?.abort();
 		await this.#line;
 		await Promise.all([this.#share, ...this.#remotes.values()].map((each) => each?.close()));
+		await this.#hub?.close();
+		this.#hub = undefined;
+	}
+
+	/** Updates `vikash.always-on` on connected remote `id` over its gate. */
+	async updateRemote(id: string): Promise<void> {
+		const remote = this.#remotes.get(id);
+		if (remote === undefined) throw new Error("remote is not connected");
+		await remote.updatePlugin();
 	}
 
 	/** Runs `wanted` and nothing else; what is wanted as it runs already goes on. */
@@ -94,6 +135,7 @@ export class Links {
 
 	async #change({ remotes, clients }: Wanted): Promise<void> {
 		if (this.#closed) return;
+		this.#hub?.setClients(clients);
 		const share = clients.length === 0 ? "" : JSON.stringify(clients);
 		if ((this.#share?.made ?? "") !== share) {
 			await this.#share?.close();
@@ -103,7 +145,14 @@ export class Links {
 					const { tailcat } = await this.#ready();
 					const { dataDir } = this.#options;
 					const say = (line: string) => log("share", line);
-					const opened = await Share.open({ dataDir, port: await this.#port(), clients, tailcat, log: say });
+					const opened = await Share.open({
+						dataDir,
+						port: await this.#port(),
+						clients,
+						...(this.#agentSocket === undefined ? {} : { agentSocket: this.#agentSocket }),
+						tailcat,
+						log: say,
+					});
 					this.#share = { made: share, close: () => opened.close() };
 				} catch (error) {
 					log("share", `failed: ${(error as Error).message}`);
@@ -112,26 +161,53 @@ export class Links {
 		}
 		for (const [id, running] of this.#remotes) {
 			const remote = remotes.find((each) => each.id === id);
-			if (remote !== undefined && JSON.stringify(remote) === running.made) continue;
+			if (remote !== undefined && remoteIdentity(remote) === running.made) {
+				await running.setShareMachine(remote.shareMachine);
+				continue;
+			}
 			this.#remotes.delete(id);
 			await running.close();
 			this.#link(id, undefined);
+			this.#machineLink(id, undefined);
+			this.#version(id, undefined);
 		}
 		for (const remote of remotes) if (!this.#remotes.has(remote.id)) await this.#connect(remote);
 	}
 
 	/** One link's failure leaves the others running; the page and the log say it. */
 	async #connect(remote: WantedRemote): Promise<void> {
-		const { id, name, port } = remote;
+		const { id, name, port, shareMachine } = remote;
 		const changed = (state: LinkState) => this.#link(id, state);
+		const machineChanged = (state: MachineLinkState) => this.#machineLink(id, state);
+		const versionChanged = (version: string | null) => this.#version(id, version);
 		changed({ kind: "connecting" });
 		try {
-			const { tailcat, keyFile } = await this.#ready();
+			const { tailcat, key, keyFile } = await this.#ready();
 			const pairing = await this.#options.pairing(remote);
 			const pisDir = dirname(this.#options.dataDir);
 			const say = (line: string) => log(name, line);
-			const opened = await Remote.open({ name, pisDir, pairing, port, key: keyFile, tailcat, log: say, changed });
-			this.#remotes.set(id, { made: JSON.stringify(remote), close: () => opened.close() });
+			const opened = await Remote.open({
+				name,
+				pisDir,
+				pairing,
+				port,
+				key: keyFile,
+				clientKey: key,
+				computerName: ownName(),
+				shareMachine,
+				daemon: this.#options.daemon(),
+				tailcat,
+				log: say,
+				changed,
+				machineChanged,
+				versionChanged,
+			});
+			this.#remotes.set(id, {
+				made: remoteIdentity(remote),
+				setShareMachine: (share) => opened.setShareMachine(share),
+				updatePlugin: () => opened.updatePlugin(),
+				close: () => opened.close(),
+			});
 		} catch (error) {
 			changed({ kind: "failed", problem: (error as Error).message });
 			log(name, `failed: ${(error as Error).message}`);
@@ -141,6 +217,16 @@ export class Links {
 	#link(id: string, state: LinkState | undefined): void {
 		const { [id]: _, ...links } = this.#shown.links;
 		this.#show({ links: state === undefined ? links : { ...links, [id]: state } });
+	}
+
+	#machineLink(id: string, state: MachineLinkState | undefined): void {
+		const { [id]: _, ...machineLinks } = this.#shown.machineLinks;
+		this.#show({ machineLinks: state === undefined ? machineLinks : { ...machineLinks, [id]: state } });
+	}
+
+	#version(id: string, version: string | null | undefined): void {
+		const { [id]: _, ...versions } = this.#shown.versions;
+		this.#show({ versions: version === undefined ? versions : { ...versions, [id]: version } });
 	}
 
 	#show(change: Partial<Shown>): void {
@@ -166,7 +252,7 @@ export class Links {
 	}
 
 	async #prepare(): Promise<Tools> {
-		const tailcat = await ensureTailcat(this.#dir, (line) => log("tailcat", line));
+		const tailcat = await ensureTailcat(this.#dir, (line) => log("tailcat", line), this.#closing.signal);
 		const keyFile = join(this.#dir, "client.private.json");
 		const shown = join(this.#dir, "client.public");
 		const kept = await readFile(shown, "utf8").catch(() => undefined);
@@ -296,6 +382,11 @@ export class Links {
 			},
 		);
 	}
+}
+
+/** What identifies a remote tunnel: everything except `shareMachine`, which toggles in place. */
+function remoteIdentity({ id, name, port, secret }: WantedRemote): string {
+	return JSON.stringify({ id, name, port, secret });
 }
 
 /** The Pis `setup.sh --list` printed. */

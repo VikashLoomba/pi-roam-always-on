@@ -141,7 +141,8 @@ start_pi() {
 
 install_plugin() {
 	if pi-roam plugin list --pi "$pi" </dev/null | grep -q "[[:space:]]${PLUGIN}[[:space:]]"; then
-		say "the plugin is installed already"
+		say "the plugin is installed already; updating from $SOURCE"
+		pi-roam plugin update "$SOURCE" --pi "$pi" </dev/null >&2 || say "note: plugin update skipped"
 		return
 	fi
 	case "$SOURCE" in git:*) command -v git >/dev/null 2>&1 || die "git is needed to install the plugin" ;; esac

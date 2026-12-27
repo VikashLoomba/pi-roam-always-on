@@ -30,9 +30,9 @@ export function askLine(to: NetConnectOpts, request: unknown, ms: number): Promi
 }
 
 /** Answers the one JSON line of `socket` with `answer`'s value; ends it without an answer when that rejects. */
-export function answerLine(socket: Socket, answer: (request: unknown) => Promise<unknown>): void {
+export function answerLine(socket: Socket, answer: (request: unknown) => Promise<unknown>, timeoutMs = 30_000): void {
 	socket.on("error", () => socket.destroy());
-	socket.setTimeout(30_000, () => socket.destroy());
+	socket.setTimeout(timeoutMs, () => socket.destroy());
 	onLine(socket, (line) => {
 		void (async () => {
 			try {

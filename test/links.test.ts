@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { answerLine } from "../lines.ts";
 import { pisIn } from "../links.ts";
 import { entryName, hashOf, known, pairingCode, pairingOf } from "../pairing.ts";
+import { PLUGIN_VERSION } from "../plugin.ts";
 import { closeProxy, openProxy, verified } from "../relay.ts";
 import { localLink, localStatus } from "../remote.ts";
 import { SETUP_SCRIPT } from "../script.ts";
@@ -28,7 +29,7 @@ test("an owner link opens at the local port", () => {
 	});
 });
 
-test("the gate wants the token and passes two questions only", async () => {
+test("the gate authenticates the client token, answers version, and forwards server.sock commands", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "gate-"));
 	const socket = join(dir, "server.sock");
 	const asked: unknown[] = [];
@@ -43,14 +44,33 @@ test("the gate wants the token and passes two questions only", async () => {
 		assert.deepEqual(await gateAnswer({ token: "right", ask: "status" }, [hashOf("right")], socket), {
 			kind: "running",
 		});
+		assert.deepEqual(await gateAnswer({ token: "right", ask: "version" }, [hashOf("right")], socket), {
+			version: PLUGIN_VERSION,
+		});
+		assert.deepEqual(
+			await gateAnswer(
+				{ token: "right", ask: "plugin-update", args: { source: "git:x" } },
+				[hashOf("right")],
+				socket,
+			),
+			{ kind: "running" },
+		);
 		await assert.rejects(gateAnswer({ token: "wrong", ask: "owner-link" }, [hashOf("right")], socket), /wrong token/);
 		await assert.rejects(gateAnswer({ ask: "status" }, [hashOf("right")], socket), /wrong token/);
-		await assert.rejects(gateAnswer({ token: "right", ask: "stop" }, [hashOf("right")], socket), /not served/);
-		assert.deepEqual(asked, [{ kind: "status" }]);
+		await assert.rejects(gateAnswer({ token: "right" }, [hashOf("right")], socket), /invalid request/);
+		assert.deepEqual(asked, [
+			{ kind: "status" },
+			{ kind: "command", name: "plugin-update", args: { source: "git:x" } },
+		]);
 	} finally {
 		server.close();
 		await rm(dir, { recursive: true });
 	}
+});
+
+test("PLUGIN_VERSION matches plugin.json", async () => {
+	const manifest = JSON.parse(await readFile(new URL("../plugin.json", import.meta.url), "utf8"));
+	assert.equal(PLUGIN_VERSION, manifest.version);
 });
 
 test("sharing with nobody named is refused: tailcat would let everyone in", async () => {

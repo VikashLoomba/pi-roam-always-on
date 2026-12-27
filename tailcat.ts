@@ -31,7 +31,7 @@ const ARCHIVES: Readonly<Record<string, { readonly file: string; readonly sha256
 };
 
 /** tailcat's path: the installed one, else the release for this platform, downloaded once into `dir`. */
-export async function ensureTailcat(dir: string, log: (line: string) => void): Promise<string> {
+export async function ensureTailcat(dir: string, log: (line: string) => void, signal?: AbortSignal): Promise<string> {
 	const kept = join(dir, `tailcat-${VERSION}`);
 	const path = [...(process.env.PATH ?? "").split(delimiter), ...FOLDERS].filter(Boolean);
 	for (const each of [...path.map((folder) => join(folder, "tailcat")), kept]) {
@@ -50,7 +50,8 @@ export async function ensureTailcat(dir: string, log: (line: string) => void): P
 		);
 	const url = `${RELEASES}/v${VERSION}/tailcat_${VERSION}_${archive.file}.tar.gz`;
 	log(`downloading ${url}`);
-	const answer = await fetch(url, { signal: AbortSignal.timeout(120_000) });
+	const timeout = AbortSignal.timeout(120_000);
+	const answer = await fetch(url, { signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]) });
 	if (!answer.ok) throw new Error(`tailcat's download failed: HTTP ${answer.status}`);
 	const bytes = Buffer.from(await answer.arrayBuffer());
 	const sha256 = createHash("sha256").update(bytes).digest("hex");

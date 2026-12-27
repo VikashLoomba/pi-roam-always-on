@@ -10,6 +10,7 @@ import {
 	RowHeading,
 	RowList,
 	RowNote,
+	SwitchRow,
 	type ThingSettingsProps,
 	useAction,
 	useMessages,
@@ -18,6 +19,7 @@ import {
 import { useState } from "react";
 import type { AlwaysOnKind, RemoteRow } from "./contract.ts";
 import { messages } from "./messages.ts";
+import { PLUGIN_VERSION } from "./plugin.ts";
 
 /** What the part reads: its registration's `read` (`web.tsx`). */
 export const SETTINGS_READ = ["computer", "remotes", "clients", "setup"] as const;
@@ -50,20 +52,44 @@ function Remotes({ held, manage }: Parts) {
 		if (link.kind === "failed") return link.problem;
 		return t(link.kind);
 	};
+	const machineNote = ({ shareMachine, machineLink, on }: RemoteRow): string => {
+		if (!shareMachine || !on) return t("shareMachineHelp");
+		if (machineLink === "connected") return t("machineShared");
+		if (machineLink === "failed") return t("machineFailed");
+		return t("machineConnecting");
+	};
 	return (
 		<>
 			<RowHeading>{t("remotes")}</RowHeading>
 			{remotes.length === 0 ? <RowNote>{t("noRemotes")}</RowNote> : null}
-			<RowList>
-				{remotes.map((remote) => (
+			{remotes.map((remote) => (
+				<RowList key={remote.id}>
 					<ValueRow
-						key={remote.id}
 						data={{ "data-always-on-remote": remote.name, "data-link": remote.link.kind }}
 						label={remote.name}
-						description={standing(remote)}
+						description={
+							remote.serverVersion !== null && remote.serverVersion !== PLUGIN_VERSION
+								? `${standing(remote)} · ${
+										remote.serverVersion === "<0.3.0"
+											? t("remoteNeedsManualUpdate")
+											: t("remoteOutOfSync", remote.serverVersion)
+									}`
+								: standing(remote)
+						}
 						control={
 							manage === undefined ? undefined : (
 								<Stack direction="row" gap="xxSmall">
+									{remote.serverVersion !== null &&
+									remote.serverVersion !== PLUGIN_VERSION &&
+									remote.serverVersion !== "<0.3.0" ? (
+										<Button
+											hierarchy="secondary"
+											pending={action.pending}
+											onClick={() => void action.run((ctx) => manage.updateRemote({ id: remote.id }, ctx))}
+										>
+											{t("updateRemote")}
+										</Button>
+									) : null}
 									<Button
 										hierarchy="secondary"
 										pending={action.pending}
@@ -86,8 +112,19 @@ function Remotes({ held, manage }: Parts) {
 							)
 						}
 					/>
-				))}
-			</RowList>
+					<SwitchRow
+						checked={remote.shareMachine}
+						description={machineNote(remote)}
+						disabled={action.pending}
+						label={t("shareMachine")}
+						onChange={
+							manage === undefined
+								? undefined
+								: (share) => void action.run((ctx) => manage.setShareMachine({ id: remote.id, share }, ctx))
+						}
+					/>
+				</RowList>
+			))}
 			<ErrorLine text={action.error} />
 		</>
 	);
@@ -290,11 +327,11 @@ function Clients({ held, manage }: Parts) {
 		<>
 			<RowHeading>{t("clients")}</RowHeading>
 			<RowList>
-				{held.data.clients.map(({ key, name }) => (
+				{held.data.clients.map(({ key, name, online }) => (
 					<ValueRow
 						key={key}
 						label={name}
-						description={`${key.slice(0, 20)}…`}
+						description={`${t(online ? "clientOnline" : "clientOffline")} · ${key.slice(0, 20)}…`}
 						control={
 							manage === undefined ? undefined : (
 								<ConfirmPopover

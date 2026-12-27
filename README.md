@@ -28,6 +28,14 @@ installed there with Homebrew.
 
 The remote Pi has its own sessions, settings and model sign-ins: sign in to a model there once.
 
+## Share this computer as a machine
+
+In **Global → Settings → Always-on Pi** on the desktop app, turn on **Share this computer as a machine** under a remote
+Pi. The desktop app opens a reverse `pi-env` channel over the existing tailcat tunnel (port 82), and the remote Pi adds
+this computer to its **Machines** list (`vikash.always-on.machine`) so sessions there can run tools, terminals and
+Files on it while the desktop app is open. Revoking the computer on the remote Pi disconnects it and removes its
+machine.
+
 ## Security
 
 - A pairing code is a secret. With your Mac's key it makes its holder an owner of the remote Pi. Your Mac keeps it in

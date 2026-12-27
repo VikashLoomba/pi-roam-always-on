@@ -15,10 +15,12 @@ import { chmod, mkdir, readdir, rm, rmdir, stat } from "node:fs/promises";
 import type { Server as HttpServer } from "node:http";
 import { createServer, type Server } from "node:net";
 import { join } from "node:path";
+import { AgentClient } from "./agent-tunnel.ts";
+import type { MachineLinkState } from "./contract.ts";
 import { answerLine, askLine, fields } from "./lines.ts";
 import type { Pairing } from "./pairing.ts";
 import { closeProxy, openProxy } from "./relay.ts";
-import { GATE_PORT, PAGE_PORT } from "./share.ts";
+import { AGENT_PORT, GATE_PORT, PAGE_PORT } from "./share.ts";
 import { Tailcat } from "./tailcat.ts";
 
 const ASK_MS = 4000;
@@ -40,10 +42,16 @@ export type RemoteOptions = {
 	readonly port: number;
 	/** This computer's client key's file. */
 	readonly key: string;
+	readonly clientKey: string;
+	readonly computerName: string;
+	readonly shareMachine: boolean;
+	readonly daemon: string | undefined;
 	readonly tailcat: string;
 	readonly log: (line: string) => void;
 	/** Told each change of how the link stands. */
 	readonly changed: (state: LinkState) => void;
+	readonly machineChanged: (state: MachineLinkState) => void;
+	readonly versionChanged?: (version: string | null) => void;
 };
 
 /** How a link stands. */
@@ -55,6 +63,7 @@ export type LinkState =
 type Link = {
 	readonly tunnel: Tailcat;
 	readonly gate: number;
+	readonly agent: number;
 	readonly port: number;
 	readonly proxy: HttpServer;
 	readonly sockets: readonly Server[];
@@ -67,15 +76,19 @@ export class Remote {
 	readonly #ended: number;
 	/** The remote Pi's own port, as its last status said. */
 	#remotePort: number;
+	#shareMachine: boolean;
 	#link: Link | undefined;
+	#agent: AgentClient | undefined;
 	#timer: NodeJS.Timeout | undefined;
 	#failures = 0;
+	#versionChecked = false;
 	#closed = false;
 
 	private constructor(options: RemoteOptions, ended: number) {
 		this.#options = options;
 		this.#dir = join(options.pisDir, options.name);
 		this.#remotePort = options.pairing.port;
+		this.#shareMachine = options.shareMachine;
 		this.#ended = ended;
 	}
 
@@ -83,6 +96,33 @@ export class Remote {
 		const remote = new Remote(options, await endedPid());
 		await remote.#connect();
 		return remote;
+	}
+
+	async setShareMachine(share: boolean): Promise<void> {
+		if (this.#shareMachine === share) return;
+		this.#shareMachine = share;
+		if (this.#closed) return;
+		if (share) this.#startAgent();
+		else await this.#stopAgent();
+	}
+
+	/** Updates `vikash.always-on` on the remote Pi over its authenticated gate. */
+	async updatePlugin(): Promise<void> {
+		const listed = fields(await this.#ask("plugin-sources", undefined, 15_000));
+		const rows = Array.isArray(fields(listed.value).sources)
+			? (fields(listed.value).sources as Record<string, unknown>[])
+			: [];
+		const found = rows.find((each) => Array.isArray(each.plugins) && each.plugins.includes("vikash.always-on"));
+		const source = typeof found?.source === "string" ? found.source : "git:github.com/VikashLoomba/pi-roam-always-on";
+		const res = fields(await this.#ask("plugin-update", { source }, 120_000));
+		if (res.kind !== "answer") throw new Error(typeof res.message === "string" ? res.message : "update failed");
+		const value = fields(res.value);
+		if (value.ok === false) {
+			const lines = Array.isArray(value.lines) ? value.lines.join("\n") : "update failed";
+			throw new Error(lines);
+		}
+		this.#versionChecked = false;
+		await this.#checkVersion();
 	}
 
 	async close(): Promise<void> {
@@ -97,16 +137,24 @@ export class Remote {
 		const port = await freePort(this.#options.port).catch(() => freePort(0));
 		const page = await freePort(0);
 		const gate = await freePort(0);
+		const agent = await freePort(0);
 		const proxy = await openProxy({
 			port,
 			tunnel: page,
 			token: pairing.token,
 			remotePort: () => this.#remotePort,
 		});
-		const args = ["forward", `--key=${key}`, pairing.address, `${page}:${PAGE_PORT}`, `${gate}:${GATE_PORT}`];
+		const args = [
+			"forward",
+			`--key=${key}`,
+			pairing.address,
+			`${page}:${PAGE_PORT}`,
+			`${gate}:${GATE_PORT}`,
+			`${agent}:${AGENT_PORT}`,
+		];
 		const tunnel = new Tailcat(tailcat, args, log);
 		const sockets: Server[] = [];
-		this.#link = { tunnel, gate, port, proxy, sockets };
+		this.#link = { tunnel, gate, agent, port, proxy, sockets };
 		try {
 			for (const [file, answer] of [
 				["server.sock", (request: unknown) => this.#serverAnswer(request)],
@@ -119,7 +167,33 @@ export class Remote {
 		}
 		log(`${name} opens at port ${port}`);
 		this.#failures = 0;
+		this.#versionChecked = false;
+		if (this.#shareMachine) this.#startAgent();
+		else this.#options.machineChanged("off");
 		this.#next(1000);
+	}
+
+	#startAgent(): void {
+		const link = this.#link;
+		if (link === undefined || this.#agent !== undefined || !this.#shareMachine) return;
+		const { pairing, clientKey, computerName, daemon, machineChanged } = this.#options;
+		this.#agent = new AgentClient({
+			target: { host: "127.0.0.1", port: link.agent },
+			token: pairing.token,
+			key: clientKey,
+			name: computerName,
+			daemon,
+			changed: (state) => {
+				if (this.#agent !== undefined) machineChanged(state);
+			},
+		});
+	}
+
+	async #stopAgent(): Promise<void> {
+		const agent = this.#agent;
+		this.#agent = undefined;
+		if (agent !== undefined) await agent.close();
+		if (!this.#closed) this.#options.machineChanged("off");
 	}
 
 	#next(ms: number): void {
@@ -129,6 +203,9 @@ export class Remote {
 
 	async #disconnect(): Promise<void> {
 		clearTimeout(this.#timer);
+		this.#versionChecked = false;
+		if (!this.#closed) this.#options.versionChanged?.(null);
+		await this.#stopAgent();
 		const link = this.#link;
 		if (link === undefined) return;
 		this.#link = undefined;
@@ -158,7 +235,10 @@ export class Remote {
 			const { port } = fields(await this.#ask("status"));
 			if (typeof port === "number") this.#remotePort = port;
 			this.#failures = 0;
-			if (this.#link === link) this.#options.changed({ kind: "connected", port: link.port });
+			if (this.#link === link) {
+				this.#options.changed({ kind: "connected", port: link.port });
+				if (!this.#versionChecked) void this.#checkVersion();
+			}
 		} catch (error) {
 			this.#failures += 1;
 			// The first tries of a new tunnel fail while it meets the other end.
@@ -169,10 +249,26 @@ export class Remote {
 		if (this.#link === link) this.#next(this.#failures > 0 && this.#failures < 3 ? 2000 : CHECK_MS);
 	}
 
-	#ask(ask: "status" | "owner-link"): Promise<unknown> {
+	async #checkVersion(): Promise<void> {
+		const link = this.#link;
+		if (link === undefined) return;
+		this.#versionChecked = true;
+		try {
+			const { version } = fields(await this.#ask("version"));
+			if (this.#link === link) this.#options.versionChanged?.(typeof version === "string" ? version : "<0.3.0");
+		} catch {
+			if (this.#link === link) this.#options.versionChanged?.("<0.3.0");
+		}
+	}
+
+	#ask(ask: string, args?: unknown, ms = ASK_MS): Promise<unknown> {
 		if (this.#link === undefined) throw new Error("not connected");
 		const to = { host: "127.0.0.1", port: this.#link.gate };
-		return askLine(to, { token: this.#options.pairing.token, ask }, ASK_MS);
+		const body =
+			args === undefined
+				? { token: this.#options.pairing.token, ask }
+				: { token: this.#options.pairing.token, ask, args };
+		return askLine(to, body, ms);
 	}
 
 	async #serverAnswer(request: unknown): Promise<unknown> {

@@ -15,12 +15,14 @@ import {
 import { Http, OwnerAccess, thingServer } from "@earendil-works/pi-roam/v1/server";
 import { AlwaysOnKind } from "./contract.ts";
 import { Engine, serveEngine } from "./engine.ts";
+import { serveAlwaysOnMachine } from "./machine.ts";
 import { messages } from "./messages.ts";
 import { alwaysOnPlugin } from "./plugin.ts";
 import { RELAY, verified } from "./relay.ts";
 
 export default defineFacet((host) => {
 	serveEngine(host);
+	serveAlwaysOnMachine(host, (self) => self.get(Engine, {}).online);
 	contribute(host, alwaysOnPlugin.id("links"), (self) => {
 		const engine = self.get(Engine, {});
 		self.contribute(Http, {
@@ -50,6 +52,8 @@ export default defineFacet((host) => {
 				setup: () => engine.setup,
 				pair: owned((args, ctx) => engine.pair(args, ctx)),
 				setOn: owned((args, ctx) => engine.setOn(args, ctx)),
+				setShareMachine: owned((args, ctx) => engine.setShareMachine(args, ctx)),
+				updateRemote: owned((args, ctx) => engine.updateRemote(args, ctx)),
 				remove: owned((args, ctx) => engine.remove(args, ctx)),
 				revoke: owned((args, ctx) => engine.revoke(args, ctx)),
 				look: owned((args, ctx) => engine.look(args, ctx)),

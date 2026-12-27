@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.0]
+
+- Share the paired desktop computer back to the always-on Pi as a machine (`vikash.always-on.machine`, implementing `pi.environments.machine`) over the existing tailcat tunnel.
+- Per-remote **Share this computer as a machine** switch in Settings.
+
 ## [0.2.0]
 
 - Settings for the remotes: add one over SSH, or with a command and a pairing code; disconnect, remove, revoke.
