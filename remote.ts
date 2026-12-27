@@ -1,0 +1,266 @@
+// The Mac's side: a remote Pi as an entry among this computer's Pis, which the desktop app lists.
+//
+// The app finds a Pi by its folder in Pi's data folder: it asks `server.sock` there for the status (its port) and an
+// owner link, then opens http://127.0.0.1:<port>. This keeps such a folder whose sockets answer for the remote and
+// whose port is this plugin's proxy to it (`relay.ts`). It never holds a Pi's data.
+//
+// Pi's own commands act on what these sockets say, so they say only what is safe here:
+// - The pids are tailcat's: Pi kills them when a stop fails, and the remote's would name other programs of this Mac.
+// - A stop ends the link for a while, never the remote Pi.
+// - A restart is told that a process that has ended took it over, so Pi gives up. It would start a new Pi in the folder.
+// - While the remote is away the "supervisor" still answers: the entry shows as starting, and nothing starts there.
+
+import { execFile } from "node:child_process";
+import { chmod, mkdir, readdir, rm, rmdir, stat } from "node:fs/promises";
+import type { Server as HttpServer } from "node:http";
+import { createServer, type Server } from "node:net";
+import { join } from "node:path";
+import { answerLine, askLine, fields } from "./lines.ts";
+import type { Pairing } from "./pairing.ts";
+import { closeProxy, openProxy } from "./relay.ts";
+import { GATE_PORT, PAGE_PORT } from "./share.ts";
+import { Tailcat } from "./tailcat.ts";
+
+const ASK_MS = 4000;
+const CHECK_MS = 10_000;
+/** Checks failed in a row before tailcat is started anew: a tunnel stuck after a sleep. */
+const STUCK = 4;
+/** How long a stop lasts. */
+const STOPPED_MS = 30_000;
+/** The longest socket path macOS binds. */
+const MAX_SOCKET_PATH = 103;
+
+export type RemoteOptions = {
+	/** The entry's name in the app. */
+	readonly name: string;
+	/** The folder of this computer's Pis. */
+	readonly pisDir: string;
+	readonly pairing: Pairing;
+	/** The port its page opens at here, while it is free. */
+	readonly port: number;
+	/** This computer's client key's file. */
+	readonly key: string;
+	readonly tailcat: string;
+	readonly log: (line: string) => void;
+	/** Told each change of how the link stands. */
+	readonly changed: (state: LinkState) => void;
+};
+
+/** How a link stands. */
+export type LinkState =
+	| { readonly kind: "connecting" | "paused" }
+	| { readonly kind: "connected"; readonly port: number }
+	| { readonly kind: "unreachable" | "failed"; readonly problem: string };
+
+type Link = {
+	readonly tunnel: Tailcat;
+	readonly gate: number;
+	readonly port: number;
+	readonly proxy: HttpServer;
+	readonly sockets: readonly Server[];
+};
+
+export class Remote {
+	readonly #options: RemoteOptions;
+	readonly #dir: string;
+	/** The pid of a process that has ended. */
+	readonly #ended: number;
+	/** The remote Pi's own port, as its last status said. */
+	#remotePort: number;
+	#link: Link | undefined;
+	#timer: NodeJS.Timeout | undefined;
+	#failures = 0;
+	#closed = false;
+
+	private constructor(options: RemoteOptions, ended: number) {
+		this.#options = options;
+		this.#dir = join(options.pisDir, options.name);
+		this.#remotePort = options.pairing.port;
+		this.#ended = ended;
+	}
+
+	static async open(options: RemoteOptions): Promise<Remote> {
+		const remote = new Remote(options, await endedPid());
+		await remote.#connect();
+		return remote;
+	}
+
+	async close(): Promise<void> {
+		this.#closed = true;
+		await this.#disconnect();
+	}
+
+	async #connect(): Promise<void> {
+		const { key, log, name, pairing, tailcat, changed } = this.#options;
+		changed({ kind: "connecting" });
+		await ownFolder(this.#dir);
+		const port = await freePort(this.#options.port).catch(() => freePort(0));
+		const page = await freePort(0);
+		const gate = await freePort(0);
+		const proxy = await openProxy({
+			port,
+			tunnel: page,
+			token: pairing.token,
+			remotePort: () => this.#remotePort,
+		});
+		const args = ["forward", `--key=${key}`, pairing.address, `${page}:${PAGE_PORT}`, `${gate}:${GATE_PORT}`];
+		const tunnel = new Tailcat(tailcat, args, log);
+		const sockets: Server[] = [];
+		this.#link = { tunnel, gate, port, proxy, sockets };
+		try {
+			for (const [file, answer] of [
+				["server.sock", (request: unknown) => this.#serverAnswer(request)],
+				["supervisor.sock", (request: unknown) => this.#supervisorAnswer(request)],
+			] as const)
+				sockets.push(await listenOn(join(this.#dir, file), answer));
+		} catch (error) {
+			await this.#disconnect();
+			throw error;
+		}
+		log(`${name} opens at port ${port}`);
+		this.#failures = 0;
+		this.#next(1000);
+	}
+
+	#next(ms: number): void {
+		clearTimeout(this.#timer);
+		this.#timer = setTimeout(() => void this.#check(), ms);
+	}
+
+	async #disconnect(): Promise<void> {
+		clearTimeout(this.#timer);
+		const link = this.#link;
+		if (link === undefined) return;
+		this.#link = undefined;
+		closeProxy(link.proxy);
+		for (const server of link.sockets) server.close();
+		for (const name of ["server.sock", "supervisor.sock"]) await rm(join(this.#dir, name), { force: true });
+		// Only while empty: whatever else is there is not this plugin's.
+		await rmdir(this.#dir).catch(() => {});
+		await link.tunnel.close();
+	}
+
+	/** A stop asked by the app or `pi-roam stop`: this link's alone, and back after a while. */
+	#pause(): void {
+		void this.#disconnect().then(() => {
+			if (this.#closed) return;
+			this.#options.changed({ kind: "paused" });
+			this.#timer = setTimeout(() => {
+				this.#connect().catch((error: Error) => this.#options.changed({ kind: "failed", problem: error.message }));
+			}, STOPPED_MS);
+		});
+	}
+
+	async #check(): Promise<void> {
+		const link = this.#link;
+		if (link === undefined) return;
+		try {
+			const { port } = fields(await this.#ask("status"));
+			if (typeof port === "number") this.#remotePort = port;
+			this.#failures = 0;
+			if (this.#link === link) this.#options.changed({ kind: "connected", port: link.port });
+		} catch (error) {
+			this.#failures += 1;
+			// The first tries of a new tunnel fail while it meets the other end.
+			if (this.#failures >= 3 && this.#link === link)
+				this.#options.changed({ kind: "unreachable", problem: (error as Error).message });
+			if (this.#failures % STUCK === 0 && this.#link === link) link.tunnel.restart();
+		}
+		if (this.#link === link) this.#next(this.#failures > 0 && this.#failures < 3 ? 2000 : CHECK_MS);
+	}
+
+	#ask(ask: "status" | "owner-link"): Promise<unknown> {
+		if (this.#link === undefined) throw new Error("not connected");
+		const to = { host: "127.0.0.1", port: this.#link.gate };
+		return askLine(to, { token: this.#options.pairing.token, ask }, ASK_MS);
+	}
+
+	async #serverAnswer(request: unknown): Promise<unknown> {
+		const { kind, name } = fields(request);
+		const port = this.#link?.port ?? this.#options.port;
+		if (kind === "status") return localStatus(await this.#ask("status"), this.#pid(), port);
+		if (kind !== "command" || typeof name !== "string") return { kind: "invalid" };
+		if (name === "owner-link") return localLink(await this.#ask("owner-link"), port);
+		if (name === "stop") {
+			setImmediate(() => this.#pause());
+			return { kind: "answer", value: null };
+		}
+		return { kind: "unknown", name };
+	}
+
+	async #supervisorAnswer(request: unknown): Promise<unknown> {
+		const { kind } = fields(request);
+		if (kind === "status") return { kind: "supervising", pid: this.#pid(), server: this.#pid() };
+		if (kind === "hand-over") return { kind: "handed-over", pid: this.#ended };
+		if (kind !== "stop") return { kind: "invalid" };
+		setImmediate(() => this.#pause());
+		return { kind: "stopping" };
+	}
+
+	#pid(): number {
+		return this.#link?.tunnel.pid ?? this.#ended;
+	}
+}
+
+/** The remote's status as this computer's: tailcat's pid for the Pi's, no workers, the local port. */
+export function localStatus(answer: unknown, pid: number, port: number): unknown {
+	const status = fields(answer);
+	if (status.kind !== "running" && status.kind !== "starting") throw new Error("no status");
+	return { ...status, pid, workers: [], ...(status.kind === "running" ? { port, host: "127.0.0.1" } : {}) };
+}
+
+/** The remote's owner link at the local port. */
+export function localLink(answer: unknown, port: number): unknown {
+	const { kind, value } = fields(answer);
+	if (kind !== "answer" || typeof value !== "string") throw new Error("no owner link");
+	const link = new URL(value);
+	return { kind, value: `http://127.0.0.1:${port}${link.pathname}${link.search}${link.hash}` };
+}
+
+/** Makes `dir`, refusing one that holds anything but this plugin's own sockets: a real Pi's data. */
+async function ownFolder(dir: string): Promise<void> {
+	await mkdir(dir, { recursive: true, mode: 0o700 });
+	if (!(await stat(dir)).isDirectory()) throw new Error(`${dir} is no folder`);
+	const others = (await readdir(dir)).filter((name) => name !== "server.sock" && name !== "supervisor.sock");
+	if (others.length > 0) throw new Error(`${dir} holds a Pi of this computer: give the remote another name`);
+	await chmod(dir, 0o700);
+}
+
+/** Listens on `path`, over a dead socket's file but never a live one's. */
+async function listenOn(path: string, answer: (request: unknown) => Promise<unknown>): Promise<Server> {
+	if (Buffer.byteLength(path) > MAX_SOCKET_PATH)
+		throw new Error(`${path} is too long: give the remote a shorter name`);
+	const live = await askLine({ path }, { kind: "status" }, 1000).then(
+		() => true,
+		(error: NodeJS.ErrnoException) => error.code !== "ENOENT" && error.code !== "ECONNREFUSED",
+	);
+	if (live) throw new Error(`${path} is in use`);
+	await rm(path, { force: true });
+	const server = createServer((socket) => answerLine(socket, answer));
+	await new Promise<void>((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(path, resolve);
+	});
+	return server;
+}
+
+/** `port` when it is free on loopback, any free one for 0. */
+export function freePort(port: number): Promise<number> {
+	return new Promise((resolve, reject) => {
+		const server = createServer();
+		server.once("error", reject);
+		server.listen(port, "127.0.0.1", () => {
+			const address = server.address();
+			server.close(() => (typeof address === "object" && address !== null ? resolve(address.port) : reject()));
+		});
+	});
+}
+
+function endedPid(): Promise<number> {
+	return new Promise((resolve, reject) => {
+		const child = execFile("/bin/sh", ["-c", ":"], () => {
+			if (child.pid === undefined) reject(new Error("/bin/sh did not start"));
+			else resolve(child.pid);
+		});
+	});
+}

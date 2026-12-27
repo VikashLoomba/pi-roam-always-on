@@ -1,0 +1,50 @@
+# Always-on Pi
+
+Use a Pi that runs on another computer from the desktop app, over [tailcat](https://github.com/tailscale/tailcat),
+without Radius. The remote Pi shows in the app's list of Pis. Its sessions and agents run on that computer, whether or
+not this one is on.
+
+## Set up
+
+On your Mac:
+
+```sh
+brew install tailcat
+pi-roam plugin install git:github.com/VikashLoomba/pi-roam-always-on
+```
+
+Then open **Always-on Pi** in Global's settings and add the other computer, in one of two ways:
+
+- **Over SSH.** Type `user@host`. The plugin shows the Pis there; choose one, or let it start one. It uses your own SSH
+  setup and asks for no password, so a key must work already.
+- **With a command.** Run the shown command on the other computer and paste the pairing code it prints.
+
+Both run [`setup.sh`](setup.sh) there. It installs Pi Roam if it is missing, starts a Pi or takes a running one,
+installs this plugin in it, and lets your Mac in. The plugin there downloads its own tailcat (a pinned release, checked
+by its SHA-256) and makes its own keys. With a systemd user session, the Pi also starts with the computer.
+
+The other computer needs Linux (x64, arm64 or armv7) with `curl`, `git` and `tar`. A Mac works too once tailcat is
+installed there with Homebrew.
+
+The remote Pi has its own sessions, settings and model sign-ins: sign in to a model there once.
+
+## Security
+
+- A pairing code is a secret. With your Mac's key it makes its holder an owner of the remote Pi. Your Mac keeps it in
+  Pi's secrets; the remote keeps only a hash of its token.
+- Only the Macs let in can connect. Each has its own token; revoke one in the remote Pi's own **Always-on Pi** settings.
+- Only owners can change these settings.
+- tailcat meets through Tailscale's public, rate-limited relays, and goes direct when it can. Traffic is encrypted end
+  to end either way.
+
+## How it behaves
+
+- Stopping the entry from the app disconnects it for 30 seconds. The remote Pi keeps running. Restarting it is refused.
+- While the remote can't be reached the entry shows as starting.
+- The links end with this Pi's server: with the Mac's Pi stopped the entry is gone, and the remote's agents go on.
+- It relies on how the desktop app finds this computer's Pis (their folders and sockets), which Pi Roam doesn't document
+  as an API. An update of Pi Roam may break the entry in the list.
+
+## Work on it
+
+`npm run check` and `npm test`. `setup.sh` travels in the plugin as `script.ts`: run `npm run script` after changing it.

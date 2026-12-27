@@ -1,0 +1,7 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "vikash.always-on",
+	"version": "0.2.0",
+	"title": "Always-on Pi",
+	"description": "Use a Pi that runs on another computer from the desktop app, over tailcat, without Radius."
+}
