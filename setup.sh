@@ -51,6 +51,7 @@ main() {
 
 	PATH="$HOME/.local/bin:$PATH"
 	export PATH
+	find_roam
 
 	if [ "$list" = 1 ]; then
 		list_pis
@@ -72,6 +73,17 @@ main() {
 
 	say "done. Paste this pairing code into the always-on plugin on the other computer. Keep it secret."
 	printf 'pairing-code %s\n' "$code"
+}
+
+# ssh runs this with a short PATH, without what nvm and the like add in a shell's startup files: pi-roam is looked for
+# beside the node a Pi runs with now, then where this user's own shell finds it.
+find_roam() {
+	if command -v pi-roam >/dev/null 2>&1; then return; fi
+	bin=$(ps -u "$(id -u)" -o args= 2>/dev/null | sed -n 's#^\(/[^ ]*\)/node /[^ ]*/pi-roam/dist/supervisor\.js .*#\1#p' | head -n 1)
+	if [ -z "$bin" ] || [ ! -x "$bin/pi-roam" ]; then
+		bin=$("${SHELL:-/bin/sh}" -lic 'command -v pi-roam' </dev/null 2>/dev/null | sed -n 's#^\(/.*\)/pi-roam$#\1#p' | tail -n 1)
+	fi
+	if [ -n "$bin" ] && [ -x "$bin/pi-roam" ]; then PATH="$bin:$PATH"; fi
 }
 
 # One line per Pi: pi <name> <running|...> <port or ->
