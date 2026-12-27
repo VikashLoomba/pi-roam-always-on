@@ -22,7 +22,7 @@ Usage: setup.sh --allow <key> [--name <text>] [--pi <name>] [--port <n>] [--no-b
   --name     what to call that computer here
   --pi       the Pi to use; made when there is none of that name (default: the one that runs, else "default")
   --port     the port for a Pi this starts
-  --no-boot  don't start the Pi when this computer starts
+  --no-boot  don't start a Pi this started when this computer starts; one that ran already is left as it is
   --list     print this computer's Pis and change nothing
 EOF
 }
@@ -35,7 +35,7 @@ die() {
 need() { [ "$1" -ge 2 ] || die "$2 needs a value"; }
 
 main() {
-	allow='' label='' pi='' port='' boot=1 list=0
+	allow='' label='' pi='' port='' boot=1 list=0 started=0
 	while [ $# -gt 0 ]; do
 		case "$1" in
 			--allow) need $# "$1"; allow=$2; shift 2 ;;
@@ -67,7 +67,8 @@ main() {
 	start_pi
 	install_plugin
 	pair
-	if [ "$boot" = 1 ]; then start_at_boot; fi
+	# A Pi that ran already keeps the way it starts.
+	if [ "$boot" = 1 ] && [ "$started" = 1 ]; then start_at_boot; fi
 
 	say "done. Paste this pairing code into the always-on plugin on the other computer. Keep it secret."
 	printf 'pairing-code %s\n' "$code"
@@ -117,6 +118,7 @@ start_pi() {
 	say "starting the Pi $pi"
 	# Its output holds an owner link: it stays out of this script's.
 	pi-roam start --pi "$pi" ${port:+--port "$port"} </dev/null >/dev/null || die "the Pi $pi didn't start"
+	started=1
 	tries=0
 	while [ "$(state_of)" != running ]; do
 		tries=$((tries + 1))

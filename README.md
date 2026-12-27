@@ -20,7 +20,8 @@ Then open **Always-on Pi** in Global's settings and add the other computer, in o
 
 Both run [`setup.sh`](setup.sh) there. It installs Pi Roam if it is missing, starts a Pi or takes a running one,
 installs this plugin in it, and lets your Mac in. The plugin there downloads its own tailcat (a pinned release, checked
-by its SHA-256) and makes its own keys. With a systemd user session, the Pi also starts with the computer.
+by its SHA-256) and makes its own keys. A Pi that ran already keeps
+the way it starts; one that setup starts also starts with the computer, where there is a systemd user session.
 
 The other computer needs Linux (x64, arm64 or armv7) with `curl`, `git` and `tar`. A Mac works too once tailcat is
 installed there with Homebrew.
