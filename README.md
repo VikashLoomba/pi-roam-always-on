@@ -6,11 +6,10 @@ not this one is on.
 
 ## Set up
 
-On your Mac:
+On your Mac, run `brew install tailcat`. Then install the plugin from Pi's Plugins tab, with this source:
 
-```sh
-brew install tailcat
-pi-roam plugin install git:github.com/VikashLoomba/pi-roam-always-on
+```text
+git:github.com/VikashLoomba/pi-roam-always-on
 ```
 
 Then open **Always-on Pi** in Global's settings and add the other computer, in one of two ways:
@@ -47,4 +46,8 @@ The remote Pi has its own sessions, settings and model sign-ins: sign in to a mo
 
 ## Work on it
 
-`npm run check` and `npm test`. `setup.sh` travels in the plugin as `script.ts`: run `npm run script` after changing it.
+The plugin has no npm dependencies. Pi Roam runs `npm install` for any plugin with a `package.json`, so the development
+one is kept as `package.dev.json`. In a clone, copy it to `package.json` (ignored by git) and `package-lock.dev.json` to
+`package-lock.json`, then run `npm install --ignore-scripts`, `npm run check` and `npm test`.
+
+`setup.sh` travels in the plugin as `script.ts`: run `npm run script` after changing it.
