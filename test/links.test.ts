@@ -6,14 +6,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { answerLine } from "../lines.ts";
-import { pisIn } from "../links.ts";
 import { entryName, hashOf, known, pairingCode, pairingOf } from "../pairing.ts";
 import { PLUGIN_VERSION } from "../plugin.ts";
 import { closeProxy, openProxy, verified } from "../relay.ts";
 import { localLink, localStatus } from "../remote.ts";
-import { SETUP_SCRIPT } from "../script.ts";
 import { gateAnswer, Share } from "../share.ts";
-import { shownLine, targetOf } from "../ssh.ts";
+import { parseRemoteInspection, shownLine, targetOf } from "../ssh.ts";
 
 test("the remote's pids never reach this computer", () => {
 	const status = localStatus({ kind: "running", pid: 8, workers: [41, 42], port: 8799, host: "0.0.0.0" }, 999, 8899);
@@ -110,15 +108,15 @@ test("what the setup says is shown without its secrets", () => {
 	assert.equal(shownLine("pairing-code aop1_abc"), "pairing-code (code)");
 });
 
-test("the Pis the script lists", () => {
-	assert.deepEqual(pisIn("roam installed\npi default running 8799\npi old stopped -\nnoise\n"), [
-		{ name: "default", running: true, port: 8799 },
-		{ name: "old", running: false, port: null },
-	]);
-});
-
-test("the shipped script is setup.sh", async () => {
-	assert.equal(SETUP_SCRIPT, await readFile(new URL("../setup.sh", import.meta.url), "utf8"));
+test("remote SSH inspection parses Pis cleanly", () => {
+	assert.deepEqual(parseRemoteInspection("ROAM installed\nPI default running 8799\nPI old stopped -\nnoise\n"), {
+		installed: true,
+		pis: [
+			{ name: "default", running: true, port: 8799 },
+			{ name: "old", running: false, port: null },
+		],
+	});
+	assert.deepEqual(parseRemoteInspection("ROAM missing\n"), { installed: false, pis: [] });
 });
 
 test("the proxy marks requests for the relay, and drops marks and hosts that aren't its own", async () => {

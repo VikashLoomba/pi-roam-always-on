@@ -5,9 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { answerLine } from "../lines.ts";
-import { pisIn } from "../links.ts";
 import { hashOf, pairingCode, pairingOf, relayOf, tsNodeHostname } from "../pairing.ts";
 import { gateAnswer } from "../share.ts";
+import { needsPluginUpdateForRelay, parseRemoteInspection } from "../ssh.ts";
 import { parseSystemTailscaleStatus } from "../system-tailscale.ts";
 import { TsNode } from "../ts-helper.ts";
 
@@ -92,34 +92,48 @@ test("parseSystemTailscaleStatus extracts Running local Tailscale identity and r
 	assert.equal(parseSystemTailscaleStatus("not json"), null);
 });
 
-test("pisIn enriches running Pis with detected plugin and provisioned Tailscale node info", () => {
+test("parseRemoteInspection parses real status.json and fallback tsnet state in TypeScript", () => {
 	const out = [
-		"roam installed",
-		"pi default running 8798",
-		"pi-plugin default 0.6.0 tailscale Running pi-vikash-system",
-		"pi legacy running 8799",
-		"pi-plugin legacy 0.4.0 - provisioned -",
-		"pi other stopped -",
+		"ROAM installed",
+		"PI default running 8798",
+		"PLUGIN default 0.7.0",
+		'STATUS default {"version":"0.7.0","relay":"tailscale","tailscaleState":"Running","tailscaleHost":"pi-vikash-system","tailscaleIp":"100.116.100.62"}',
+		"PI legacy running 8799",
+		"PLUGIN legacy 0.4.0",
+		"TSSTATE legacy 1",
+		"PI other stopped -",
 	].join("\n");
-	assert.deepEqual(pisIn(out), [
-		{
-			name: "default",
-			running: true,
-			port: 8798,
-			pluginVersion: "0.6.0",
-			pluginRelay: "tailscale",
-			tailscaleProvisioned: true,
-			tailscaleHost: "pi-vikash-system",
-		},
-		{
-			name: "legacy",
-			running: true,
-			port: 8799,
-			pluginVersion: "0.4.0",
-			tailscaleProvisioned: true,
-		},
-		{ name: "other", running: false, port: null },
-	]);
+	assert.deepEqual(parseRemoteInspection(out), {
+		installed: true,
+		pis: [
+			{
+				name: "default",
+				running: true,
+				port: 8798,
+				pluginVersion: "0.7.0",
+				pluginRelay: "tailscale",
+				tailscaleProvisioned: true,
+				tailscaleHost: "pi-vikash-system",
+			},
+			{
+				name: "legacy",
+				running: true,
+				port: 8799,
+				pluginVersion: "0.4.0",
+				tailscaleProvisioned: true,
+			},
+			{ name: "other", running: false, port: null },
+		],
+	});
+});
+
+test("needsPluginUpdateForRelay updates only pre-0.4.0 remotes for Tailscale", () => {
+	assert.equal(needsPluginUpdateForRelay(undefined, "tailscale"), false);
+	assert.equal(needsPluginUpdateForRelay("0.2.0", "tailcat"), false);
+	assert.equal(needsPluginUpdateForRelay("0.3.0", "tailscale"), true);
+	assert.equal(needsPluginUpdateForRelay("unknown", "tailscale"), true);
+	assert.equal(needsPluginUpdateForRelay("0.4.0", "tailscale"), false);
+	assert.equal(needsPluginUpdateForRelay("0.7.0", "tailscale"), false);
 });
 
 test("tsNodeHostname prefixes pi- once and stays DNS-label safe", () => {

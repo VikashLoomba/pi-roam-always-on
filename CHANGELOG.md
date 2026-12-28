@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0]
+
+- Refactored SSH provisioning (`ssh.ts`) into a first-class TypeScript flow (`inspectRemote` and `provisionRemote`)
+  that parses `status.json` as real JSON and runs focused SSH steps directly instead of piping an embedded `setup.sh`.
+- Stripped `setup.sh` down to the standalone curl fallback for machines without SSH, and removed `script.ts` /
+  `build-script.mjs`.
+
 ## [0.6.0]
 
 - Direct tailnet HTTPS (`:443` over MagicDNS) is now **opt-in** (off by default via **Serve directly over Tailscale

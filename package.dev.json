@@ -1,12 +1,11 @@
 {
 	"name": "pi-roam-always-on",
-	"version": "0.6.0",
+	"version": "0.7.0",
 	"type": "module",
 	"license": "MIT",
 	"description": "Use a Pi that runs on another computer from the desktop app, over tailcat or an embedded Tailscale node, and share the desktop computer back as a machine, without Radius.",
 	"keywords": ["pi-roam-plugin"],
 	"scripts": {
-		"script": "node build-script.mjs && biome check --write script.ts",
 		"ts-helper": "cd tshelper && CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o ~/.local/bin/always-on-ts .",
 		"format": "biome check --write .",
 		"check": "tsc -p . && biome check --error-on-warnings . && pi-roam plugin check .",
@@ -31,5 +30,5 @@
 	"exports": {
 		"./contract": "./contract.ts"
 	},
-	"files": ["*.ts", "*.tsx", "plugin.json", "setup.sh", "CHANGELOG.md", "!build-script.mjs"]
+	"files": ["*.ts", "*.tsx", "plugin.json", "setup.sh", "CHANGELOG.md"]
 }

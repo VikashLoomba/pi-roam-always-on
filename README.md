@@ -34,15 +34,15 @@ If using **Tailcat** on a Mac, also run `brew install tailcat`.
 Then open **Always-on Pi** in Global's settings, choose **Tailcat** or **Tailscale**, and add the other computer in one
 of two ways:
 
-- **Over SSH.** Type `user@host`. The plugin shows the Pis there; choose one, or let it start one. It uses your own SSH
-  setup and asks for no password, so a key must work already. With Tailscale, the remote Pi's interactive login link
-  appears right in the setup view.
-- **With a command.** Run the shown command on the other computer (with Tailscale, open the printed sign-in link) and
-  paste the pairing code it prints.
+- **Over SSH (main path).** Type `user@host`. The plugin inspects the remote computer directly over SSH, shows any
+  running Pis (including an already-running `vikash.always-on` plugin or provisioned Tailscale node), and installs only
+  what is missing. It uses your own SSH setup and asks for no password, so a key must work already. With Tailscale,
+  the remote Pi's interactive login link appears right in the setup view.
+- **With a command (no-SSH fallback).** Run the shown [`setup.sh`](setup.sh) curl command on the other computer (with
+  Tailscale, open the printed sign-in link) and paste the pairing code it prints.
 
-Both run [`setup.sh`](setup.sh) there. It installs Pi Roam if it is missing, starts a Pi or takes a running one,
-installs this plugin in it, and lets your Mac in. A Pi that ran already keeps the way it starts; one that setup starts
-also starts with the computer, where there is a systemd user session.
+Both paths converge on the same pairing flow in the remote plugin. A Pi that ran already keeps the way it starts; one
+that setup starts also starts with the computer, where there is a systemd user session.
 
 The other computer needs Linux (`x64` or `arm64`; `armv7` is also supported for tailcat) with `curl`, `git` and `tar`.
 A Mac works too.
@@ -78,8 +78,6 @@ it while the desktop app is open. Revoking the computer on the remote Pi disconn
 The plugin has no npm dependencies. Pi Roam runs `npm install` for any plugin with a `package.json`, so the development
 one is kept as `package.dev.json`. In a clone, copy it to `package.json` (ignored by git) and `package-lock.dev.json` to
 `package-lock.json`, then run `npm install --ignore-scripts`, `npm run check` and `npm test`.
-
-`setup.sh` travels in the plugin as `script.ts`: run `npm run script` after changing it.
 
 The standalone Go `tsnet` helper lives in `tshelper/`. Build and install it locally for development with
 `npm run ts-helper` (or set `ALWAYS_ON_TS_BIN=/path/to/always-on-ts`). Release tarballs are built by

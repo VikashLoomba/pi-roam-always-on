@@ -12,7 +12,6 @@ import type {
 	MachineLinkState,
 	RelayKind,
 	RelaySwitch,
-	RemotePi,
 	Setup,
 	SystemTailscale,
 	TailscaleClientMode,
@@ -23,14 +22,22 @@ import { hashOf, type Pairing, pairingCode, pairingOf, relayOf, tsNodeHostname }
 import { PLUGIN_VERSION } from "./plugin.ts";
 import { freePort, type LinkState, Remote, type RemoteTransport } from "./remote.ts";
 import { addressIn, GATE_PORT, GateServer, Share } from "./share.ts";
-import { type HostKeys, hostKeys, runScript, type Target, targetOf, trust, UnknownHost } from "./ssh.ts";
+import {
+	type HostKeys,
+	hostKeys,
+	inspectRemote,
+	provisionRemote,
+	type Target,
+	targetOf,
+	trust,
+	UnknownHost,
+} from "./ssh.ts";
 import { detectSystemTailscale, type SystemTailscaleInfo } from "./system-tailscale.ts";
 import { ensureTailcat, genkey, Tailcat } from "./tailcat.ts";
 import { ensureTsHelper, TsNode, type TsServeStatus, type TsState } from "./ts-helper.ts";
 
 const SCRIPT = "https://raw.githubusercontent.com/VikashLoomba/pi-roam-always-on/main/setup.sh";
 const LOOK_MS = 60_000;
-const INSTALL_MS = 15 * 60_000;
 const LINES = 12;
 const SWITCH_TTL_MS = 10 * 60_000;
 const SYSTEM_TS_POLL_MS = 15_000;
@@ -1069,8 +1076,8 @@ export class Links {
 		this.#step(text, async (signal) => {
 			this.#show({ setup: { kind: "looking", target: text } });
 			try {
-				const out = await runScript(target, ["--list"], () => {}, signal, LOOK_MS);
-				return { kind: "choose", target: text, installed: /^roam installed$/m.test(out), pis: pisIn(out) };
+				const { installed, pis } = await inspectRemote(target, signal, LOOK_MS);
+				return { kind: "choose", target: text, installed, pis };
 			} catch (error) {
 				if (!(error instanceof UnknownHost)) throw error;
 				this.#keys = await hostKeys(target);
@@ -1120,30 +1127,25 @@ export class Links {
 			} else {
 				key = (await this.#ready()).key;
 			}
-			const args = [
-				"--relay",
+			const pairing = await provisionRemote({
+				target,
+				pi,
 				relay,
-				"--allow",
-				key,
-				"--name",
-				ownName(),
-				...(pi === undefined ? [] : ["--pi", pi]),
-			];
-			const line = (each: string) => {
-				if (signal.aborted) return;
-				const match = /^tailscale-auth-url (https:\/\/\S+)$/.exec(each);
-				if (match?.[1] !== undefined) {
-					authUrl = match[1];
+				clientKey: key,
+				clientName: ownName(),
+				onLine: (each) => {
+					if (signal.aborted) return;
+					lines = [...lines, each].slice(-LINES);
 					show();
-					return;
-				}
-				lines = [...lines, each].slice(-LINES);
-				show();
-			};
-			const out = await runScript(target, args, line, signal, INSTALL_MS);
-			const code = /^pairing-code (\S+)$/m.exec(out)?.[1];
-			if (code === undefined) throw new Error("the setup gave no pairing code");
-			const name = await this.#options.add(pairingOf(code), tsMode);
+				},
+				onAuthUrl: (url) => {
+					if (signal.aborted) return;
+					authUrl = url;
+					show();
+				},
+				signal,
+			});
+			const name = await this.#options.add(pairing, tsMode);
 			return { kind: "done", target: text, name };
 		});
 	}
@@ -1189,39 +1191,6 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 			resolve();
 		}, ms);
 		signal.addEventListener("abort", onAbort, { once: true });
-	});
-}
-
-/** The Pis `setup.sh --list` printed, enriched with any `pi-plugin` lines for running Pis. */
-export function pisIn(out: string): RemotePi[] {
-	const pluginByPi = new Map<
-		string,
-		{
-			readonly pluginVersion: string;
-			readonly pluginRelay?: RelayKind;
-			readonly tailscaleProvisioned?: boolean;
-			readonly tailscaleHost?: string;
-		}
-	>();
-	for (const match of out.matchAll(/^pi-plugin ([a-z0-9][a-z0-9-]*) (\S+) (tailcat|tailscale|-) (\S+) (\S+)$/gm)) {
-		const [, name = "", ver = "", relay = "-", tsState = "-", tsHost = "-"] = match;
-		const tsProvisioned =
-			tsState === "Running" || tsState === "Starting" || tsState === "provisioned" ? true : undefined;
-		pluginByPi.set(name, {
-			pluginVersion: ver,
-			...(relay === "tailcat" || relay === "tailscale" ? { pluginRelay: relay } : {}),
-			...(tsProvisioned === undefined ? {} : { tailscaleProvisioned: tsProvisioned }),
-			...(tsHost !== "-" ? { tailscaleHost: tsHost } : {}),
-		});
-	}
-	return [...out.matchAll(/^pi ([a-z0-9][a-z0-9-]*) (\S+) (\d+|-)$/gm)].map(([, name = "", state, port]) => {
-		const info = pluginByPi.get(name);
-		return {
-			name,
-			running: state === "running",
-			port: port === "-" ? null : Number(port),
-			...(info === undefined ? {} : info),
-		};
 	});
 }
 
