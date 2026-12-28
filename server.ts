@@ -28,6 +28,9 @@ export default defineFacet((host) => {
 		self.contribute(Http, {
 			relays: [{ name: RELAY, verify: ({ headers }) => verified(headers, engine.hashes.value) }],
 		});
+	});
+	contribute(host, alwaysOnPlugin.id("https-host"), (self) => {
+		const engine = self.get(Engine, {});
 		self.contribute(
 			Http,
 			self.derive([engine.httpsHost], ([httpsHost]) => ({ hosts: httpsHost === null ? [] : [httpsHost] })),

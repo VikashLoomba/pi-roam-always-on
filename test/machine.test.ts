@@ -16,6 +16,7 @@ import {
 	fauxAssistantMessage,
 	fauxText,
 	fauxToolCall,
+	Http,
 	OneThing,
 	piEnvDaemons,
 } from "@earendil-works/pi-roam/v1/server";
@@ -308,5 +309,29 @@ describe("Always-on client machines in Pi Roam", () => {
 		assert.equal(await readFile(join(workDir, "note.txt"), "utf8"), "from-server\n");
 		assert.match(h.results().find((each) => each.tool === "bash")?.text ?? "", /from-server/);
 		assert.match(h.sections().get("machine") ?? "", /Worker Mac/);
+	});
+
+	it("registers Http relay and exposes Tailscale relay state cleanly", async () => {
+		const ctx = withAbortSignal(AbortSignal.timeout(10_000), BACKGROUND_CONTEXT);
+		const router = await server.host.registry(Http, ctx);
+		await until(router, (r) => r.relays.some((each) => each.name === "vikash.always-on"), ctx);
+		assert.ok(router.value.relays.some((each) => each.name === "vikash.always-on"));
+
+		const store = await thingsStore(server.host, ctx);
+		const alwaysOnId = await server.host.root(async (sctx) => {
+			const one = await sctx.get(OneThing, { kind: AlwaysOnKind.name });
+			return (await until(one.thing, (v) => v !== "", sctx)) as string;
+		}, ctx);
+		const client = await server.client(me, ctx);
+		try {
+			await client.root(async (cctx) => {
+				const ao = await cctx.get(AlwaysOnKind.contract, { workspace: store.pi, thing: alwaysOnId as never });
+				assert.equal(ao.shareRelay?.value, "tailcat");
+				assert.deepEqual(ao.tailscale?.value, { kind: "off" });
+				assert.deepEqual(ao.relaySwitch?.value, { kind: "idle" });
+			}, ctx);
+		} finally {
+			await client.close(BACKGROUND_CONTEXT);
+		}
 	});
 });
