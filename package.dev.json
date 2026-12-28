@@ -1,6 +1,6 @@
 {
 	"name": "pi-roam-always-on",
-	"version": "0.5.0",
+	"version": "0.6.0",
 	"type": "module",
 	"license": "MIT",
 	"description": "Use a Pi that runs on another computer from the desktop app, over tailcat or an embedded Tailscale node, and share the desktop computer back as a machine, without Radius.",

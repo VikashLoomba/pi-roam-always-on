@@ -104,6 +104,15 @@ const TsClientModes = alwaysOnPlugin.document("ts-client-modes", {
 	initial: () => ({ modes: [] }),
 });
 
+/** Separate v1 document for opt-in direct tailnet HTTPS (`:443` over MagicDNS) when sharing via Tailscale; OFF by default. */
+const TsHttpsPrefs = alwaysOnPlugin.document("ts-https-prefs", {
+	schema: obj({ enabled: bool() }),
+	version: 1,
+	persist: true,
+	checkpointWhen: () => true,
+	initial: () => ({ enabled: false }),
+});
+
 /** What the thing, the relay, the setup and the machine kind share. Server only; it checks no caller. */
 export const Engine = alwaysOnPlugin.local("engine", {
 	version: 1,
@@ -113,6 +122,7 @@ export const Engine = alwaysOnPlugin.local("engine", {
 		systemTailscale: SystemTailscale,
 		tailscale: TailscaleStatus,
 		shareRelay: RelayKind,
+		tailscaleHttps: bool(),
 		httpsHost: union([str(), nul()]),
 		remotes: arr(RemoteRow),
 		clients: arr(ClientRow),
@@ -132,6 +142,7 @@ export const Engine = alwaysOnPlugin.local("engine", {
 		install: method(obj({ pi: opt(str()), relay: opt(RelayKind) }), nul()),
 		cancelSetup: method(obj({}), nul()),
 		setShareRelay: method(obj({ relay: RelayKind }), nul()),
+		setTailscaleHttps: method(obj({ enabled: bool() }), nul()),
 		startTailscale: method(obj({ hostname: opt(str()) }), nul()),
 		logoutTailscale: method(obj({}), nul()),
 		switchRemoteRelay: method(obj({ id: str(), relay: RelayKind }), nul()),
@@ -145,6 +156,7 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 		const prefs = self.document(MachinePrefs);
 		const relayPrefs = self.document(RelayPrefs);
 		const tsClientModes = self.document(TsClientModes);
+		const tsHttpsPrefs = self.document(TsHttpsPrefs);
 		const secrets = self.get(Secrets, {});
 		const one = self.get(OneThing, { kind: AlwaysOnKind.name });
 		const things = self.get(Things, {});
@@ -372,11 +384,12 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 		});
 		self.on(
 			self.derive(
-				[stored, prefs, relayPrefs, tsClientModes, one.thing],
-				([linksData, machinePrefs, rPrefs, modesDoc, thing]) => ({
+				[stored, prefs, relayPrefs, tsClientModes, tsHttpsPrefs, one.thing],
+				([linksData, machinePrefs, rPrefs, modesDoc, httpsDoc, thing]) => ({
 					links: linksData,
 					sharedRemotes: machinePrefs.sharedRemotes,
 					shareRelay: rPrefs.shareRelay,
+					tailscaleHttps: httpsDoc.enabled,
 					tailscaleHostname: rPrefs.tailscaleHostname,
 					remoteRelays: rPrefs.remoteRelays,
 					tsModes: modesDoc.modes,
@@ -392,6 +405,7 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 				const remotes = value.links.remotes.filter(({ on }) => on);
 				void links.value.apply({
 					shareRelay: value.shareRelay,
+					tailscaleHttps: value.tailscaleHttps,
 					tailscaleHostname: value.tailscaleHostname,
 					remotes: remotes.map(({ id, name, port, secret }) => {
 						const meta = relayMeta.get(id);
@@ -416,6 +430,7 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 			systemTailscale: self.derive([shown], ([{ systemTailscale }]) => systemTailscale),
 			tailscale: self.derive([shown], ([{ tailscale }]) => tailscale),
 			shareRelay: self.derive([relayPrefs], ([{ shareRelay }]) => shareRelay),
+			tailscaleHttps: self.derive([tsHttpsPrefs], ([{ enabled }]) => enabled),
 			httpsHost: self.derive([shown], ([{ httpsHost }]) => httpsHost),
 			setup: self.derive([shown], ([{ setup }]) => setup),
 			relaySwitch: self.derive([shown], ([{ relaySwitch }]) => relaySwitch),
@@ -529,6 +544,12 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 			},
 			setShareRelay: async ({ relay }, ctx) => {
 				await setShareRelay(relay, ctx);
+				return null;
+			},
+			setTailscaleHttps: async ({ enabled }, ctx) => {
+				await tsHttpsPrefs.change((draft) => {
+					draft.enabled = enabled;
+				}, ctx);
 				return null;
 			},
 			startTailscale: async ({ hostname }, ctx) => {

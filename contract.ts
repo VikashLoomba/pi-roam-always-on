@@ -104,7 +104,19 @@ export const TailscaleStatus = union([
 ]);
 export type TailscaleStatus = Static<typeof TailscaleStatus>;
 
-export const RemotePi = obj({ name: str(), running: bool(), port: union([int(), nul()]) });
+export const RemotePi = obj({
+	name: str(),
+	running: bool(),
+	port: union([int(), nul()]),
+	/** Installed `vikash.always-on` version on that Pi, when already running. */
+	pluginVersion: opt(str()),
+	/** Active sharing relay reported by that Pi, when known. */
+	pluginRelay: opt(RelayKind),
+	/** Whether an embedded Tailscale node (`tsnet`) is already provisioned on that Pi. */
+	tailscaleProvisioned: opt(bool()),
+	/** Hostname of the provisioned Tailscale node on that Pi, when known. */
+	tailscaleHost: opt(str()),
+});
 export type RemotePi = Static<typeof RemotePi>;
 
 /** A setup over SSH: looking for Pis there, the owner's answers, then the setup script's run. */
@@ -164,6 +176,7 @@ export const AlwaysOnKind = alwaysOnPlugin.thing("remotes", {
 		systemTailscale: SystemTailscale,
 		tailscale: TailscaleStatus,
 		shareRelay: RelayKind,
+		tailscaleHttps: bool(),
 		remotes: arr(RemoteRow),
 		clients: arr(ClientRow),
 		setup: Setup,
@@ -192,6 +205,8 @@ export const AlwaysOnKind = alwaysOnPlugin.thing("remotes", {
 		cancelSetup: method(obj({}), nul()),
 		/** Chooses which relay this Pi uses to share itself (`tailcat` or `tailscale`). */
 		setShareRelay: method(obj({ relay: RelayKind }), nul()),
+		/** Enables or disables opt-in direct tailnet HTTPS (`:443` over MagicDNS) when sharing via Tailscale. */
+		setTailscaleHttps: method(obj({ enabled: bool() }), nul()),
 		/** Starts this Pi's embedded Tailscale node (for interactive login or hosting). */
 		startTailscale: method(obj({ hostname: opt(str({ max: 63 })) }), nul()),
 		/** Signs out and stops this Pi's embedded Tailscale node. */
@@ -210,6 +225,7 @@ export const AlwaysOnKind = alwaysOnPlugin.thing("remotes", {
 				"systemTailscale",
 				"tailscale",
 				"shareRelay",
+				"tailscaleHttps",
 				"remotes",
 				"clients",
 				"setup",
@@ -225,6 +241,7 @@ export const AlwaysOnKind = alwaysOnPlugin.thing("remotes", {
 				"install",
 				"cancelSetup",
 				"setShareRelay",
+				"setTailscaleHttps",
 				"startTailscale",
 				"logoutTailscale",
 				"switchRemoteRelay",

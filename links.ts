@@ -20,6 +20,7 @@ import type {
 } from "./contract.ts";
 import { askLine, fields } from "./lines.ts";
 import { hashOf, type Pairing, pairingCode, pairingOf, relayOf, tsNodeHostname } from "./pairing.ts";
+import { PLUGIN_VERSION } from "./plugin.ts";
 import { freePort, type LinkState, Remote, type RemoteTransport } from "./remote.ts";
 import { addressIn, GATE_PORT, GateServer, Share } from "./share.ts";
 import { type HostKeys, hostKeys, runScript, type Target, targetOf, trust, UnknownHost } from "./ssh.ts";
@@ -46,6 +47,7 @@ export type WantedRemote = {
 export type WantedClient = { readonly key: string; readonly hash: string };
 export type Wanted = {
 	readonly shareRelay: RelayKind;
+	readonly tailscaleHttps: boolean;
 	readonly tailscaleHostname: string;
 	readonly remotes: readonly WantedRemote[];
 	readonly clients: readonly WantedClient[];
@@ -135,7 +137,13 @@ export class Links {
 	readonly #options: LinksOptions;
 	readonly #dir: string;
 	#shown = NOTHING_SHOWN;
-	#wanted: Wanted = { shareRelay: "tailcat", tailscaleHostname: "", remotes: [], clients: [] };
+	#wanted: Wanted = {
+		shareRelay: "tailcat",
+		tailscaleHttps: false,
+		tailscaleHostname: "",
+		remotes: [],
+		clients: [],
+	};
 	readonly #remotes = new Map<string, RunningRemote>();
 	#share: Running | undefined;
 	#gate: GateServer | undefined;
@@ -338,16 +346,19 @@ export class Links {
 						...(shareRelay === "tailscale" ? clients.map((c) => c.key) : []),
 						...(this.#pendingSwitch?.relay === "tailscale" ? [this.#pendingSwitch.key] : []),
 					];
+					const wantHttps = wanted.tailscaleHttps && node.state.magicDns && node.state.certDomains.length > 0;
 					node.serve({
 						page: await this.#port(),
 						gate: this.#gate?.path ?? "",
 						agent: this.#agentSocket ?? "",
-						https: true,
+						https: wantHttps,
 						allowedPeers: tsPeers,
 					});
+					this.#syncTsShown(this.#tsHostname || tsNodeHostname(ownName()), node.state, node.serveStatus);
 				} else {
 					node.unserve();
 					this.#show({ httpsHost: null });
+					this.#syncTsShown(this.#tsHostname || tsNodeHostname(ownName()), node.state, node.serveStatus);
 				}
 			} catch (error) {
 				log("tailscale", `failed: ${(error as Error).message}`);
@@ -359,6 +370,7 @@ export class Links {
 			await node.close();
 			this.#show({ tailscale: { kind: "off" }, httpsHost: null });
 		}
+		void this.#writeStatusFile();
 
 		// Reconcile outbound remotes.
 		for (const [id, running] of this.#remotes) {
@@ -504,6 +516,7 @@ export class Links {
 		const host = this.#tsHostname || this.#wanted.tailscaleHostname || tsNodeHostname(ownName());
 		this.#tsHostname = host;
 		let wasRunning = false;
+		let hadHttpsCerts = false;
 		const node = new TsNode({
 			binary,
 			stateDir,
@@ -511,13 +524,20 @@ export class Links {
 			log: (line) => log("tailscale", line),
 			onState: (state) => {
 				this.#syncTsShown(host, state, node.serveStatus);
+				void this.#writeStatusFile();
 				const nowRunning = state.state === "Running" && state.nodeKey !== null;
-				if (nowRunning && !wasRunning) {
-					wasRunning = true;
-					// Automatically connect any Tailscale remotes that were waiting for this computer to sign in.
+				const nowHttpsCerts = state.magicDns && state.certDomains.length > 0;
+				if (
+					(nowRunning && !wasRunning) ||
+					(nowRunning && this.#wanted.tailscaleHttps && nowHttpsCerts !== hadHttpsCerts)
+				) {
+					wasRunning = nowRunning;
+					hadHttpsCerts = nowHttpsCerts;
+					// Connect waiting Tailscale remotes and reconcile opt-in HTTPS serve state.
 					void this.apply(this.#wanted);
-				} else if (!nowRunning) {
-					wasRunning = false;
+				} else {
+					wasRunning = nowRunning;
+					hadHttpsCerts = nowHttpsCerts;
 				}
 			},
 			onServe: (serve) => {
@@ -533,7 +553,16 @@ export class Links {
 
 	#syncTsShown(hostnameText: string, state: TsState, serve: TsServeStatus): void {
 		if (this.#closed) return;
-		const httpsHost = serve.httpsUrl?.startsWith("https://") ? serve.httpsUrl.slice("https://".length) : null;
+		const wantHttps = this.#wanted.shareRelay === "tailscale" && this.#wanted.tailscaleHttps;
+		const canHttps = state.magicDns && state.certDomains.length > 0;
+		const httpsUrl = wantHttps && canHttps ? serve.httpsUrl : null;
+		const httpsNote =
+			wantHttps && state.state === "Running"
+				? canHttps
+					? serve.httpsNote
+					: "Enable MagicDNS and HTTPS in your Tailscale admin console for direct https:// access."
+				: null;
+		const httpsHost = httpsUrl?.startsWith("https://") ? httpsUrl.slice("https://".length) : null;
 		if (state.state === "Running") {
 			const command =
 				state.nodeKey === null
@@ -546,8 +575,8 @@ export class Links {
 					hostname: hostnameText,
 					dnsName: state.dnsName,
 					ipv4: state.ipv4,
-					httpsUrl: serve.httpsUrl,
-					httpsNote: serve.httpsNote,
+					httpsUrl,
+					httpsNote,
 					tailnet: state.tailnet,
 					nodeKey: state.nodeKey,
 					command,
@@ -563,6 +592,26 @@ export class Links {
 			return;
 		}
 		this.#show({ httpsHost: null, tailscale: { kind: "starting" } });
+	}
+
+	/** Writes a small non-secret status snapshot (`status.json`) for `setup.sh --list` to detect this running node. */
+	async #writeStatusFile(): Promise<void> {
+		if (this.#closed) return;
+		const tsState = this.#tsNode?.state;
+		const payload: Record<string, string> = {
+			version: PLUGIN_VERSION,
+			relay: this.#wanted.shareRelay,
+			...(tsState === undefined ? {} : { tailscaleState: tsState.state }),
+			...(this.#tsHostname !== "" ? { tailscaleHost: this.#tsHostname } : {}),
+			...(tsState?.ipv4 ? { tailscaleIp: tsState.ipv4 } : {}),
+		};
+		const to = join(this.#dir, "status.json");
+		try {
+			await writeFile(`${to}.new`, `${JSON.stringify(payload)}\n`, { mode: 0o600 });
+			await rename(`${to}.new`, to);
+		} catch {
+			// Best-effort status file; ignore transient errors during shutdown.
+		}
 	}
 
 	// --- Server-side gate hooks for live relay switching ---
@@ -613,8 +662,9 @@ export class Links {
 			await this.apply(this.#wanted);
 			const port = await this.#port();
 			const address = st.ipv4 ?? st.ipv6 ?? st.dnsName ?? "";
-			const certDomain = st.certDomains[0]?.replace(/\.$/, "");
-			const httpsUrl = node.serveStatus.httpsUrl ?? (certDomain ? `https://${certDomain}` : null);
+			const certDomain =
+				this.#wanted.tailscaleHttps && st.magicDns ? st.certDomains[0]?.replace(/\.$/, "") : undefined;
+			const httpsUrl = certDomain === undefined ? null : (node.serveStatus.httpsUrl ?? `https://${certDomain}`);
 			return {
 				status: "ready",
 				code: pairingCode({
@@ -978,7 +1028,10 @@ export class Links {
 						.catch(() => node.state);
 				}
 				const address = node.state.ipv4 ?? node.state.ipv6 ?? node.state.dnsName ?? "";
-				const certDomain = node.state.certDomains[0]?.replace(/\.$/, "");
+				const certDomain =
+					this.#wanted.tailscaleHttps && node.state.magicDns
+						? node.state.certDomains[0]?.replace(/\.$/, "")
+						: undefined;
 				const port = await this.#port();
 				await this.#options.setShareRelay("tailscale");
 				const token = await this.#options.letIn({ key, name: clientName });
@@ -1139,13 +1192,37 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 	});
 }
 
-/** The Pis `setup.sh --list` printed. */
+/** The Pis `setup.sh --list` printed, enriched with any `pi-plugin` lines for running Pis. */
 export function pisIn(out: string): RemotePi[] {
-	return [...out.matchAll(/^pi ([a-z0-9][a-z0-9-]*) (\S+) (\d+|-)$/gm)].map(([, name = "", state, port]) => ({
-		name,
-		running: state === "running",
-		port: port === "-" ? null : Number(port),
-	}));
+	const pluginByPi = new Map<
+		string,
+		{
+			readonly pluginVersion: string;
+			readonly pluginRelay?: RelayKind;
+			readonly tailscaleProvisioned?: boolean;
+			readonly tailscaleHost?: string;
+		}
+	>();
+	for (const match of out.matchAll(/^pi-plugin ([a-z0-9][a-z0-9-]*) (\S+) (tailcat|tailscale|-) (\S+) (\S+)$/gm)) {
+		const [, name = "", ver = "", relay = "-", tsState = "-", tsHost = "-"] = match;
+		const tsProvisioned =
+			tsState === "Running" || tsState === "Starting" || tsState === "provisioned" ? true : undefined;
+		pluginByPi.set(name, {
+			pluginVersion: ver,
+			...(relay === "tailcat" || relay === "tailscale" ? { pluginRelay: relay } : {}),
+			...(tsProvisioned === undefined ? {} : { tailscaleProvisioned: tsProvisioned }),
+			...(tsHost !== "-" ? { tailscaleHost: tsHost } : {}),
+		});
+	}
+	return [...out.matchAll(/^pi ([a-z0-9][a-z0-9-]*) (\S+) (\d+|-)$/gm)].map(([, name = "", state, port]) => {
+		const info = pluginByPi.get(name);
+		return {
+			name,
+			running: state === "running",
+			port: port === "-" ? null : Number(port),
+			...(info === undefined ? {} : info),
+		};
+	});
 }
 
 /** This computer's name as the other one shows it; safe in a shell's quotes. */

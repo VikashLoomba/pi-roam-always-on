@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.0]
+
+- Direct tailnet HTTPS (`:443` over MagicDNS) is now **opt-in** (off by default via **Serve directly over Tailscale
+  HTTPS** in the server's settings) and only enables when the tailnet permits both MagicDNS and HTTPS certificates.
+- Over SSH detection (`setup.sh --list`) now detects when `vikash.always-on` is already running on a remote Pi and
+  whether a Tailscale node is already provisioned there, showing it in the Pi picker and connecting directly to the
+  existing node without unnecessarily reloading the plugin.
+
 ## [0.5.0]
 
 - Automatically detect and use a locally running system Tailscale client (e.g. Tailscale.app on macOS or `tailscaled` on

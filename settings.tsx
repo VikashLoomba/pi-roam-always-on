@@ -28,6 +28,7 @@ export const SETTINGS_READ = [
 	"systemTailscale",
 	"tailscale",
 	"shareRelay",
+	"tailscaleHttps",
 	"remotes",
 	"clients",
 	"setup",
@@ -411,7 +412,7 @@ function TailscaleGate({
 }
 
 function TailscaleSection({ held, manage }: Parts) {
-	const { systemTailscale, tailscale, shareRelay, clients } = held.data;
+	const { systemTailscale, tailscale, shareRelay, tailscaleHttps, clients } = held.data;
 	const action = useAction(held);
 	const { t } = useMessages(messages);
 	const showShareRelay = clients.length > 0 || shareRelay === "tailscale" || tailscale.kind !== "off";
@@ -478,7 +479,24 @@ function TailscaleSection({ held, manage }: Parts) {
 						control={<CopyButton value={tailscale.authUrl} aria-label={t("copyLogin")} />}
 					/>
 				) : null}
-				{tailscale.kind === "running" && tailscale.httpsUrl !== null ? (
+				{shareRelay === "tailscale" ? (
+					<SwitchRow
+						checked={tailscaleHttps}
+						description={
+							tailscaleHttps && tailscale.kind === "running" && tailscale.httpsNote !== null
+								? tailscale.httpsNote
+								: t("tsHttpsHelp")
+						}
+						disabled={action.pending}
+						label={t("tsHttpsLabel")}
+						onChange={
+							manage === undefined
+								? undefined
+								: (enabled) => void action.run((ctx) => manage.setTailscaleHttps({ enabled }, ctx))
+						}
+					/>
+				) : null}
+				{tailscaleHttps && tailscale.kind === "running" && tailscale.httpsUrl !== null ? (
 					<ValueRow
 						label={t("directHttps")}
 						description={
@@ -488,9 +506,6 @@ function TailscaleSection({ held, manage }: Parts) {
 						}
 						control={<CopyButton value={tailscale.httpsUrl} aria-label={t("copyUrl")} />}
 					/>
-				) : null}
-				{tailscale.kind === "running" && tailscale.httpsUrl === null && tailscale.httpsNote !== null ? (
-					<ValueRow label={t("directHttps")} description={tailscale.httpsNote} />
 				) : null}
 			</RowList>
 			{showShareRelay && manage !== undefined ? (
@@ -622,16 +637,37 @@ function Choose({ held, manage, setup, relay, cancel }: ChooseProps) {
 	const action = useAction(held);
 	const { t } = useMessages(messages);
 	const [pi, setPi] = useState((pis.find(({ running }) => running) ?? pis[0])?.name ?? "default");
-	const options = pis.map(({ name, running, port }) => ({
-		value: name,
-		label: running ? t("piRunning", name, String(port ?? "?")) : t("piStopped", name),
-	}));
+	const options = pis.map((each) => {
+		if (!each.running) return { value: each.name, label: t("piStopped", each.name) };
+		const portStr = String(each.port ?? "?");
+		if (each.tailscaleProvisioned) {
+			const extra = each.tailscaleHost
+				? t("piPluginTailscaleReady", each.tailscaleHost)
+				: t("piPluginTailscaleProvisioned");
+			return { value: each.name, label: t("piRunningWithPlugin", each.name, portStr, extra) };
+		}
+		if (each.pluginVersion !== undefined) {
+			return { value: each.name, label: t("piRunningWithPlugin", each.name, portStr, t("piPluginRunning")) };
+		}
+		return { value: each.name, label: t("piRunning", each.name, portStr) };
+	});
 	// A Pi of its own beside those there.
 	const fresh = ["default", "always-on"].find((name) => pis.every((each) => each.name !== name));
 	if (fresh !== undefined) options.push({ value: fresh, label: t("newPi", fresh) });
+	const picked = pis.find((each) => each.name === pi);
+	const existingTailscale = relay === "tailscale" && picked?.tailscaleProvisioned === true;
+	const existingPlugin = picked?.pluginVersion !== undefined;
 	return (
 		<>
-			<RowNote>{t(installed ? "chooseHelp" : "notInstalled", target)}</RowNote>
+			<RowNote>
+				{!installed
+					? t("notInstalled", target)
+					: existingTailscale
+						? t("chooseExistingTailscale", picked?.tailscaleHost ?? "Tailscale")
+						: existingPlugin
+							? t("chooseExistingPlugin")
+							: t("chooseHelp", target)}
+			</RowNote>
 			{installed ? (
 				<RowList>
 					<PickRow label={t("pi")} options={options} value={pi} onPick={setPi} presentation="dropdown" />
@@ -642,7 +678,7 @@ function Choose({ held, manage, setup, relay, cancel }: ChooseProps) {
 					pending={action.pending}
 					onClick={() => void action.run((ctx) => manage.install({ pi, relay }, ctx))}
 				>
-					{t("setUp")}
+					{t(existingPlugin ? "connectExisting" : "setUp")}
 				</Button>
 				{cancel}
 			</Stack>

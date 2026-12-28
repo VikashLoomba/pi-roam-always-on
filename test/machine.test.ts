@@ -327,6 +327,7 @@ describe("Always-on client machines in Pi Roam", () => {
 			await client.root(async (cctx) => {
 				const ao = await cctx.get(AlwaysOnKind.contract, { workspace: store.pi, thing: alwaysOnId as never });
 				assert.equal(ao.shareRelay?.value, "tailcat");
+				assert.equal(ao.tailscaleHttps?.value, false);
 				assert.deepEqual(ao.tailscale?.value, { kind: "off" });
 				assert.deepEqual(ao.relaySwitch?.value, { kind: "idle" });
 			}, ctx);

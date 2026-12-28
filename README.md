@@ -13,9 +13,10 @@ Choose one relay or the other — and switch an existing connected remote betwee
 - **Tailscale:** remote servers run a dedicated embedded Tailscale (`tsnet`) node (`always-on-ts`) with interactive
   browser sign-in. On the client (e.g. your Mac), if a local Tailscale client is already running it is detected and
   used automatically (no extra node on the client); otherwise the client falls back to its own embedded node.
-  - Also exposes direct **tailnet-only HTTPS** (`https://<node>.<tailnet>.ts.net`) with automatic Tailscale Let's
-    Encrypt certificates (requires MagicDNS + HTTPS enabled once in your Tailscale admin console), so any browser on
-    your tailnet can open the remote Pi directly.
+  - Optional **Serve directly over Tailscale HTTPS** switch on the server Pi (off by default) exposes
+    `https://<node>.<tailnet>.ts.net` on port 443 with automatic Tailscale Let's Encrypt certificates when MagicDNS +
+    HTTPS are enabled on your tailnet, so any browser on your tailnet can open the remote Pi directly (Pi Roam sign-in
+    is still required).
   - Switching an existing remote between Tailcat and Tailscale happens live over the authenticated gate: the new relay
     is prepared, signed in, and verified before cutting over in place (keeping the remote's name, port, and machine
     sharing setting) and stopping the previous relay.

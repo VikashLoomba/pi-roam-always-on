@@ -93,6 +93,8 @@ find_roam() {
 }
 
 # One line per Pi: pi <name> <running|...> <port or ->
+# For a running Pi with vikash.always-on enabled, also prints:
+#   pi-plugin <name> <version> <relay|-> <tsState|-> <tsHost|->
 list_pis() {
 	if ! command -v pi-roam >/dev/null 2>&1; then
 		echo "roam missing"
@@ -100,8 +102,39 @@ list_pis() {
 	fi
 	echo "roam installed"
 	pi-roam list </dev/null 2>/dev/null | awk '$1 ~ /^[a-z0-9][a-z0-9-]*$/ && NF >= 3 {
-		print "pi", $1, $2, ($3 ~ /^[0-9]+$/ ? $3 : "-")
-	}'
+		print $1, $2, ($3 ~ /^[0-9]+$/ ? $3 : "-")
+	}' | while read -r p_name p_state p_port; do
+		printf 'pi %s %s %s\n' "$p_name" "$p_state" "$p_port"
+		if [ "$p_state" = running ]; then
+			inspect_pi_plugin "$p_name"
+		fi
+	done
+}
+
+# Extracts a simple JSON string field from a single-line JSON file without requiring jq or python.
+json_str() {
+	sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" "$2" 2>/dev/null | head -n 1
+}
+
+inspect_pi_plugin() {
+	p_line=$(pi-roam plugin list --pi "$1" </dev/null 2>/dev/null | awk -v p="$PLUGIN" '$2 == p && $3 == "on" { print; exit }')
+	if [ -z "$p_line" ]; then return; fi
+	p_ver=$(printf '%s\n' "$p_line" | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+	[ -n "$p_ver" ] || p_ver='unknown'
+	p_relay='-'
+	p_ts_state='-'
+	p_ts_host='-'
+	p_data=$(pi-roam paths --pi "$1" </dev/null 2>/dev/null | sed -n 's/^data  *//p')
+	if [ -n "$p_data" ]; then
+		if [ -f "$p_data/always-on/status.json" ]; then
+			v=$(json_str relay "$p_data/always-on/status.json"); [ -n "$v" ] && p_relay=$v
+			v=$(json_str tailscaleState "$p_data/always-on/status.json"); [ -n "$v" ] && p_ts_state=$v
+			v=$(json_str tailscaleHost "$p_data/always-on/status.json"); [ -n "$v" ] && p_ts_host=$v
+		elif [ -f "$p_data/always-on/tsnet/tailscaled.state" ]; then
+			p_ts_state='provisioned'
+		fi
+	fi
+	printf 'pi-plugin %s %s %s %s %s\n' "$1" "$p_ver" "$p_relay" "$p_ts_state" "$p_ts_host"
 }
 
 install_roam() {
@@ -146,9 +179,21 @@ start_pi() {
 }
 
 install_plugin() {
-	if pi-roam plugin list --pi "$pi" </dev/null | grep -q "[[:space:]]${PLUGIN}[[:space:]]"; then
-		say "the plugin is installed already; updating from $SOURCE"
-		pi-roam plugin update "$SOURCE" --pi "$pi" </dev/null >&2 || say "note: plugin update skipped"
+	p_line=$(pi-roam plugin list --pi "$pi" </dev/null 2>/dev/null | awk -v p="$PLUGIN" '$2 == p { print; exit }')
+	if [ -n "$p_line" ]; then
+		p_ver=$(printf '%s\n' "$p_line" | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)
+		needs_update=0
+		if [ "$relay" = tailscale ]; then
+			case "$p_ver" in
+				'' | 0.1.* | 0.2.* | 0.3.*) needs_update=1 ;;
+			esac
+		fi
+		if [ "$needs_update" = 1 ]; then
+			say "updating the always-on plugin ($p_ver) from $SOURCE for Tailscale support"
+			pi-roam plugin update "$SOURCE" --pi "$pi" </dev/null >&2 || say "note: plugin update skipped"
+		else
+			say "using the running always-on plugin${p_ver:+ ($p_ver)}"
+		fi
 		return
 	fi
 	case "$SOURCE" in git:*) command -v git >/dev/null 2>&1 || die "git is needed to install the plugin" ;; esac

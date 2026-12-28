@@ -72,6 +72,20 @@ export const messages = alwaysOnPlugin.messages({
 		tsSignInFirst: "Sign in this computer's embedded Tailscale node first to add a remote over Tailscale.",
 		shareRelayHeading: "This Pi's sharing relay",
 		shareRelayHelp: "Which relay this Pi runs when serving itself to paired computers (one or the other).",
+		tsHttpsLabel: "Serve directly over Tailscale HTTPS",
+		tsHttpsHelp:
+			"Optional: serve this Pi directly at https://<node>.<tailnet>.ts.net on port 443 (requires MagicDNS and HTTPS enabled on your tailnet). Pi Roam sign-in is still required.",
+		tsHttpsUnavailable:
+			"MagicDNS and HTTPS must be enabled in your Tailscale admin console to serve directly on port 443.",
+		piRunningWithPlugin: (name: string, port: string, extra: string) => `${name} (running, port ${port} · ${extra})`,
+		piPluginTailscaleReady: (host: string) => `Tailscale ready: ${host}`,
+		piPluginTailscaleProvisioned: "Tailscale node provisioned",
+		piPluginRunning: "always-on running",
+		chooseExistingTailscale: (host: string) =>
+			`Always-on Pi is already running there with Tailscale node ${host}. Setup connects directly to it without signing in again.`,
+		chooseExistingPlugin:
+			"Always-on Pi is already running on this Pi. Setup connects directly to it without reinstalling.",
+		connectExisting: "Connect",
 		add: "Add a remote Pi",
 		how: "How to set it up",
 		overSsh: "Over SSH",

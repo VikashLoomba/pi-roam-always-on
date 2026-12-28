@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { answerLine } from "../lines.ts";
+import { pisIn } from "../links.ts";
 import { hashOf, pairingCode, pairingOf, relayOf, tsNodeHostname } from "../pairing.ts";
 import { gateAnswer } from "../share.ts";
 import { parseSystemTailscaleStatus } from "../system-tailscale.ts";
@@ -89,6 +90,36 @@ test("parseSystemTailscaleStatus extracts Running local Tailscale identity and r
 		null,
 	);
 	assert.equal(parseSystemTailscaleStatus("not json"), null);
+});
+
+test("pisIn enriches running Pis with detected plugin and provisioned Tailscale node info", () => {
+	const out = [
+		"roam installed",
+		"pi default running 8798",
+		"pi-plugin default 0.6.0 tailscale Running pi-vikash-system",
+		"pi legacy running 8799",
+		"pi-plugin legacy 0.4.0 - provisioned -",
+		"pi other stopped -",
+	].join("\n");
+	assert.deepEqual(pisIn(out), [
+		{
+			name: "default",
+			running: true,
+			port: 8798,
+			pluginVersion: "0.6.0",
+			pluginRelay: "tailscale",
+			tailscaleProvisioned: true,
+			tailscaleHost: "pi-vikash-system",
+		},
+		{
+			name: "legacy",
+			running: true,
+			port: 8799,
+			pluginVersion: "0.4.0",
+			tailscaleProvisioned: true,
+		},
+		{ name: "other", running: false, port: null },
+	]);
 });
 
 test("tsNodeHostname prefixes pi- once and stays DNS-label safe", () => {
