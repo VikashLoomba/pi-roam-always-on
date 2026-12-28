@@ -129,12 +129,31 @@ export class Remote {
 			: [];
 		const found = rows.find((each) => Array.isArray(each.plugins) && each.plugins.includes("vikash.always-on"));
 		const source = typeof found?.source === "string" ? found.source : "git:github.com/VikashLoomba/pi-roam-always-on";
-		const res = fields(await this.#ask("plugin-update", { source }, 120_000));
-		if (res.kind !== "answer") throw new Error(typeof res.message === "string" ? res.message : "update failed");
-		const value = fields(res.value);
-		if (value.ok === false) {
-			const lines = Array.isArray(value.lines) ? value.lines.join("\n") : "update failed";
-			throw new Error(lines);
+		try {
+			const res = fields(await this.#ask("plugin-update", { source }, 120_000));
+			if (res.kind !== "answer") throw new Error(typeof res.message === "string" ? res.message : "update failed");
+			const value = fields(res.value);
+			if (value.ok === false) {
+				const lines = Array.isArray(value.lines) ? value.lines.join("\n") : "update failed";
+				throw new Error(lines);
+			}
+		} catch (error) {
+			// Updating `vikash.always-on` on the remote reloads its own gate mid-request, closing the socket right as
+			// the rollout succeeds; wait briefly for the reloaded gate to answer and check its version.
+			const msg = error instanceof Error ? error.message : String(error);
+			if (!/closed before an answer|ECONNRESET|ECONNREFUSED|no answer/.test(msg)) throw error;
+			for (let tries = 0; tries < 20 && !this.#closed; tries++) {
+				await new Promise((resolve) => setTimeout(resolve, 1000));
+				const ver = await this.#ask("version", undefined, 3_000)
+					.then((ans) => fields(ans).version)
+					.catch(() => undefined);
+				if (typeof ver === "string") {
+					this.#options.versionChanged?.(ver);
+					this.#versionChecked = true;
+					return;
+				}
+			}
+			throw error;
 		}
 		this.#versionChecked = false;
 		await this.#checkVersion();

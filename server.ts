@@ -12,7 +12,7 @@ import {
 	type PiRoamPrincipal,
 	PluginError,
 } from "@earendil-works/pi-roam/v1";
-import { Http, OwnerAccess, PublicAddresses, thingServer } from "@earendil-works/pi-roam/v1/server";
+import { Http, OwnerAccess, thingServer } from "@earendil-works/pi-roam/v1/server";
 import { AlwaysOnKind } from "./contract.ts";
 import { Engine, serveEngine } from "./engine.ts";
 import { serveAlwaysOnMachine } from "./machine.ts";
@@ -34,12 +34,6 @@ export default defineFacet((host) => {
 		self.contribute(
 			Http,
 			self.derive([engine.httpsHost], ([httpsHost]) => ({ hosts: httpsHost === null ? [] : [httpsHost] })),
-		);
-		self.contribute(
-			PublicAddresses,
-			self.derive([engine.httpsHost], ([httpsHost]) =>
-				httpsHost === null ? null : { kind: "host" as const, origin: `https://${httpsHost}` },
-			),
 		);
 	});
 	thingServer(host, AlwaysOnKind, {

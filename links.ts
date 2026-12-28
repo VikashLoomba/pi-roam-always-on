@@ -251,6 +251,16 @@ export class Links {
 	/** Logs out and stops this Pi's embedded Tailscale node. */
 	async logoutTailscale(): Promise<void> {
 		this.#tsWantedExplicit = false;
+		// Close any active remotes using the embedded Tailscale node so they don't keep polling dead forward ports.
+		for (const [id, running] of [...this.#remotes]) {
+			if (running.relay === "tailscale" && running.tsMode !== "system") {
+				this.#remotes.delete(id);
+				await running.close();
+				this.#link(id, { kind: "failed", problem: "Sign in this computer's embedded Tailscale node to connect." });
+				this.#machineLink(id, "off");
+				this.#version(id, null);
+			}
+		}
 		const node = this.#tsNode;
 		this.#tsNode = undefined;
 		this.#tsStarting = undefined;
