@@ -76,6 +76,7 @@ export default defineFacet((host) => {
 				setTailscaleHttps: owned((args, ctx) => engine.setTailscaleHttps(args, ctx)),
 				startTailscale: owned((args, ctx) => engine.startTailscale(args, ctx)),
 				logoutTailscale: owned((args, ctx) => engine.logoutTailscale(args, ctx)),
+				refreshLocalTailscale: owned((args, ctx) => engine.refreshLocalTailscale(args, ctx)),
 				switchRemoteRelay: owned((args, ctx) => engine.switchRemoteRelay(args, ctx)),
 				cancelSwitch: owned((args, ctx) => engine.cancelSwitch(args, ctx)),
 			};

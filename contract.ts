@@ -211,6 +211,8 @@ export const AlwaysOnKind = alwaysOnPlugin.thing("remotes", {
 		startTailscale: method(obj({ hostname: opt(str({ max: 63 })) }), nul()),
 		/** Signs out and stops this Pi's embedded Tailscale node. */
 		logoutTailscale: method(obj({}), nul()),
+		/** Re-checks whether a local system Tailscale client is running on this computer. */
+		refreshLocalTailscale: method(obj({}), nul()),
 		/** Switches an existing connected remote `id` between `tailcat` and `tailscale` over its gate. */
 		switchRemoteRelay: method(obj({ id: str(), relay: RelayKind }), nul()),
 		/** Cancels an in-progress relay switch or dismisses a switch failure. */
@@ -244,6 +246,7 @@ export const AlwaysOnKind = alwaysOnPlugin.thing("remotes", {
 				"setTailscaleHttps",
 				"startTailscale",
 				"logoutTailscale",
+				"refreshLocalTailscale",
 				"switchRemoteRelay",
 				"cancelSwitch",
 			],

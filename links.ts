@@ -32,7 +32,7 @@ import {
 	trust,
 	UnknownHost,
 } from "./ssh.ts";
-import { detectSystemTailscale, type SystemTailscaleInfo } from "./system-tailscale.ts";
+import { detectSystemTailscale, type SystemTailscaleInfo, watchSystemTailscale } from "./system-tailscale.ts";
 import { ensureTailcat, genkey, Tailcat } from "./tailcat.ts";
 import { ensureTsHelper, TsNode, type TsServeStatus, type TsState } from "./ts-helper.ts";
 
@@ -40,7 +40,7 @@ const SCRIPT = "https://raw.githubusercontent.com/VikashLoomba/pi-roam-always-on
 const LOOK_MS = 60_000;
 const LINES = 12;
 const SWITCH_TTL_MS = 10 * 60_000;
-const SYSTEM_TS_POLL_MS = 15_000;
+const INITIAL_SYSTEM_TS_MS = 2_500;
 
 export type WantedRemote = {
 	readonly id: string;
@@ -161,7 +161,6 @@ export class Links {
 	#tsHostname = "";
 	#tsWantedExplicit = false;
 	#systemTs: SystemTailscaleInfo | null = null;
-	#systemTsTimer: NodeJS.Timeout | undefined;
 	#pendingSwitch: PendingServerSwitch | undefined;
 	#line: Promise<void> = Promise.resolve();
 	#tools: Promise<Tools> | undefined;
@@ -213,15 +212,19 @@ export class Links {
 		});
 		this.#request();
 		void this.#ready().catch(() => {});
-		void this.#refreshSystemTailscale();
-		this.#systemTsTimer = setInterval(() => void this.#refreshSystemTailscale(), SYSTEM_TS_POLL_MS);
-		this.#systemTsTimer.unref();
+		// Detect local system Tailscale before open() resolves (~5ms over LocalAPI) so the UI has the right state on first paint.
+		await Promise.race([
+			this.#refreshSystemTailscale(),
+			sleep(INITIAL_SYSTEM_TS_MS, this.#closing.signal).catch(() => {}),
+		]);
+		if (!this.#closed) {
+			void watchSystemTailscale((info) => this.#applySystemTailscale(info), this.#closing.signal);
+		}
 	}
 
 	async close(): Promise<void> {
 		this.#closed = true;
 		this.#closing.abort();
-		clearInterval(this.#systemTsTimer);
 		this.#watcher?.close();
 		this.#setup?.abort();
 		this.#switchAbort?.abort();
@@ -473,11 +476,22 @@ export class Links {
 
 	// --- Local system Tailscale detection (client side) ---
 
+	/** Re-probes local system Tailscale on demand (e.g. after the user starts Tailscale.app). */
+	refreshLocalTailscale(): Promise<SystemTailscaleInfo | null> {
+		return this.#refreshSystemTailscale();
+	}
+
 	async #refreshSystemTailscale(): Promise<SystemTailscaleInfo | null> {
 		if (this.#closed) return null;
-		const prevKey = this.#systemTs?.nodeKey ?? null;
 		const info = await detectSystemTailscale();
 		if (this.#closed) return null;
+		this.#applySystemTailscale(info);
+		return info;
+	}
+
+	#applySystemTailscale(info: SystemTailscaleInfo | null): void {
+		if (this.#closed) return;
+		const prevKey = this.#systemTs?.nodeKey ?? null;
 		this.#systemTs = info;
 		const nextShown: SystemTailscale =
 			info === null
@@ -499,7 +513,6 @@ export class Links {
 				void this.apply(this.#wanted);
 			}
 		}
-		return info;
 	}
 
 	// --- Embedded Tailscale node management ---

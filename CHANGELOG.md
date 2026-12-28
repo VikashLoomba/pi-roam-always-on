@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.7.1]
+
+- Fixed local Tailscale detection on macOS when running inside `Pi.app`: replaced the 15-second CLI polling loop
+  with Tailscale's direct LocalAPI (`5ms` HTTP status + event-driven `/localapi/v0/watch-ipn-bus` push stream, zero
+  subprocesses), awaited initial detection during startup so the UI never flashes "Sign in to Tailscale", and set
+  `TERM`/`SHLVL` on the CLI fallback so `/Applications/Tailscale.app/Contents/MacOS/Tailscale` never attempts to launch
+  a duplicate GUI instance.
+- Cleaned up the Always-on Pi settings pane: removed the stray Local Tailscale row from the bottom Embedded Tailscale
+  section, hid the Embedded Tailscale section on client-only Pis unless an embedded node or server sharing is active,
+  and added a one-click "Recheck local Tailscale" action when no local client is running.
+
 ## [0.7.0]
 
 - Refactored SSH provisioning (`ssh.ts`) into a first-class TypeScript flow (`inspectRemote` and `provisionRemote`)

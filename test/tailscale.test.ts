@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer as createHttpServer, type ServerResponse } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +9,14 @@ import { answerLine } from "../lines.ts";
 import { hashOf, pairingCode, pairingOf, relayOf, tsNodeHostname } from "../pairing.ts";
 import { gateAnswer } from "../share.ts";
 import { needsPluginUpdateForRelay, parseRemoteInspection } from "../ssh.ts";
-import { parseSystemTailscaleStatus } from "../system-tailscale.ts";
+import {
+	cliEnv,
+	fetchLocalApiStatus,
+	type LocalApiEndpoint,
+	parseSystemTailscaleStatus,
+	type SystemTailscaleInfo,
+	watchSystemTailscale,
+} from "../system-tailscale.ts";
 import { TsNode } from "../ts-helper.ts";
 
 test("Tailscale pairing codes round-trip cleanly alongside backwards-compatible tailcat codes", () => {
@@ -297,4 +305,105 @@ rl.on("close", () => process.exit(0));
 		await node.close();
 		await rm(dir, { recursive: true, force: true });
 	}
+});
+
+test("LocalAPI status fetch and watch-ipn-bus stream track Tailscale state transitions without polling", async () => {
+	const key1 = `nodekey:${"1".repeat(64)}`;
+	const key2 = `nodekey:${"2".repeat(64)}`;
+	let currentStatus: Record<string, unknown> = {
+		BackendState: "Running",
+		Self: { PublicKey: key1, HostName: "mac", DNSName: "mac.tail1.ts.net.", TailscaleIPs: ["100.64.0.1"] },
+		CurrentTailnet: { Name: "tail1.ts.net", MagicDNSEnabled: true },
+	};
+	let busRes: ServerResponse | undefined;
+	const token = "proof-secret";
+
+	const server = createHttpServer((req, res) => {
+		const expectedAuth = `Basic ${Buffer.from(`:${token}`).toString("base64")}`;
+		if (req.headers["sec-tailscale"] !== "localapi" || req.headers.authorization !== expectedAuth) {
+			res.writeHead(403).end("forbidden");
+			return;
+		}
+		if (req.url?.startsWith("/localapi/v0/status")) {
+			res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(currentStatus));
+			return;
+		}
+		if (req.url?.startsWith("/localapi/v0/watch-ipn-bus")) {
+			res.writeHead(200, { "content-type": "application/json" });
+			busRes = res;
+			res.write(`${JSON.stringify({ State: 6 })}\n`);
+			return;
+		}
+		res.writeHead(404).end();
+	});
+
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const addr = server.address();
+	assert.ok(addr !== null && typeof addr !== "string");
+	const endpoint: LocalApiEndpoint = { kind: "tcp", host: "127.0.0.1", port: addr.port, token };
+
+	const abort = new AbortController();
+	const seen: Array<SystemTailscaleInfo | null> = [];
+	const waitForCount = (n: number) =>
+		new Promise<void>((resolve, reject) => {
+			const timer = setTimeout(() => reject(new Error(`expected ${n} updates, got ${seen.length}`)), 3_000);
+			const check = () => {
+				if (seen.length >= n) {
+					clearTimeout(timer);
+					resolve();
+				} else {
+					setTimeout(check, 20);
+				}
+			};
+			check();
+		});
+
+	try {
+		// Direct status fetch works in milliseconds with proper auth header.
+		const direct = await fetchLocalApiStatus(endpoint);
+		assert.equal(direct.ok, true);
+		assert.equal(direct.info?.nodeKey, key1);
+		assert.equal(direct.info?.dnsName, "mac.tail1.ts.net");
+
+		// Event-driven watch pushes state transitions immediately.
+		const watchDone = watchSystemTailscale((info) => seen.push(info), abort.signal, {
+			discover: async () => endpoint,
+			watchDirs: [],
+		});
+		await waitForCount(1);
+		assert.equal(seen[0]?.nodeKey, key1);
+
+		// Simulate user turning Tailscale off -> State: 4 (Stopped).
+		currentStatus = { BackendState: "Stopped", Self: { PublicKey: key1 } };
+		busRes?.write(`${JSON.stringify({ State: 4 })}\n`);
+		await waitForCount(2);
+		assert.equal(seen[1], null);
+
+		// Simulate user signing back in with a new node key -> State: 6 (Running).
+		currentStatus = {
+			BackendState: "Running",
+			Self: { PublicKey: key2, HostName: "mac", DNSName: "mac.tail2.ts.net.", TailscaleIPs: ["100.64.0.2"] },
+			CurrentTailnet: { Name: "tail2.ts.net", MagicDNSEnabled: true },
+		};
+		busRes?.write(`${JSON.stringify({ State: 6 })}\n`);
+		await waitForCount(3);
+		assert.equal(seen[2]?.nodeKey, key2);
+
+		abort.abort();
+		busRes?.end();
+		await watchDone;
+	} finally {
+		abort.abort();
+		busRes?.destroy();
+		server.close();
+	}
+});
+
+test("cliEnv always provides TERM and SHLVL so macOS Tailscale.app stays in CLI mode", () => {
+	const env = cliEnv({ HOME: "/Users/test", PATH: "/usr/bin:/bin" });
+	assert.equal(env.TERM, "dumb");
+	assert.equal(env.SHLVL, "1");
+	const preserved = cliEnv({ TERM: "xterm-256color", SHLVL: "2" });
+	assert.equal(preserved.TERM, "xterm-256color");
+	assert.equal(preserved.SHLVL, "2");
 });

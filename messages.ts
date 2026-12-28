@@ -41,11 +41,8 @@ export const messages = alwaysOnPlugin.messages({
 		switchToTailscale: "Switch to Tailscale",
 		switchToTailcat: "Switch to Tailcat",
 		useLocalTailscale: "Use local Tailscale",
-		localTsReady: (node: string, ip: string) =>
-			`Using this computer's Tailscale (${node}, ${ip}). Remote servers still get their own dedicated Tailscale node.`,
-		localTsRow: "Local Tailscale",
-		localTsDetected: (node: string, ip: string) =>
-			`Running (${node}, ${ip}) — used automatically for remote connections`,
+		recheckLocalTs: "Recheck local Tailscale",
+		localTsReady: (node: string, ip: string) => `Using this computer's Tailscale (${node}, ${ip}).`,
 		switchNeedsUpdate: "Update remote plugin to 0.4.0+ before switching relays.",
 		switchPreparingLocal: (relay: string) => `Preparing ${relay} on this computer…`,
 		switchNeedsLocalLogin: "Sign in this computer's embedded Tailscale node to continue switching:",
@@ -69,7 +66,8 @@ export const messages = alwaysOnPlugin.messages({
 		tsNeedsLogin: (hostname: string) => `Waiting for Tailscale sign-in for ${hostname}:`,
 		tsWaitingUrl: "Contacting Tailscale for a sign-in link…",
 		tsConnected: (node: string, ip: string) => `Connected as ${node} (${ip})`,
-		tsSignInFirst: "Sign in this computer's embedded Tailscale node first to add a remote over Tailscale.",
+		tsSignInFirst:
+			"No local Tailscale client is running. Start Tailscale on this computer, or sign in an embedded Tailscale node.",
 		shareRelayHeading: "This Pi's sharing relay",
 		shareRelayHelp: "Which relay this Pi runs when serving itself to paired computers (one or the other).",
 		tsHttpsLabel: "Serve directly over Tailscale HTTPS",

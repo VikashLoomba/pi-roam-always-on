@@ -329,6 +329,7 @@ function AddRemote({ held, manage }: { readonly held: Held; readonly manage: Man
 					tailscale={tailscale}
 					pending={action.pending}
 					onStart={() => void action.run((ctx) => manage.startTailscale({}, ctx))}
+					onRecheck={() => void action.run((ctx) => manage.refreshLocalTailscale({}, ctx))}
 				/>
 			) : null}
 
@@ -360,10 +361,12 @@ function TailscaleGate({
 	tailscale,
 	pending,
 	onStart,
+	onRecheck,
 }: {
 	readonly tailscale: TailscaleStatus;
 	readonly pending: boolean;
 	readonly onStart: () => void;
+	readonly onRecheck: () => void;
 }) {
 	const { t } = useMessages(messages);
 	if (tailscale.kind === "off") {
@@ -373,6 +376,9 @@ function TailscaleGate({
 				<Stack direction="row" gap="xSmall">
 					<Button pending={pending} onClick={onStart}>
 						{t("tsStart")}
+					</Button>
+					<Button hierarchy="secondary" pending={pending} onClick={onRecheck}>
+						{t("recheckLocalTs")}
 					</Button>
 				</Stack>
 			</Stack>
@@ -386,6 +392,9 @@ function TailscaleGate({
 				<Stack direction="row" gap="xSmall">
 					<Button hierarchy="secondary" pending={pending} onClick={onStart}>
 						{t("tsStart")}
+					</Button>
+					<Button hierarchy="secondary" pending={pending} onClick={onRecheck}>
+						{t("recheckLocalTs")}
 					</Button>
 				</Stack>
 			</Stack>
@@ -412,10 +421,11 @@ function TailscaleGate({
 }
 
 function TailscaleSection({ held, manage }: Parts) {
-	const { systemTailscale, tailscale, shareRelay, tailscaleHttps, clients } = held.data;
+	const { tailscale, shareRelay, tailscaleHttps, clients } = held.data;
 	const action = useAction(held);
 	const { t } = useMessages(messages);
-	const showShareRelay = clients.length > 0 || shareRelay === "tailscale" || tailscale.kind !== "off";
+	const showSection = clients.length > 0 || shareRelay === "tailscale" || tailscale.kind !== "off";
+	if (!showSection) return null;
 
 	const description =
 		tailscale.kind === "off"
@@ -433,16 +443,6 @@ function TailscaleSection({ held, manage }: Parts) {
 			<RowHeading>{t("tsSection")}</RowHeading>
 			<RowNote>{t("tsSectionHelp")}</RowNote>
 			<RowList>
-				{systemTailscale.kind === "running" ? (
-					<ValueRow
-						label={t("localTsRow")}
-						description={t(
-							"localTsDetected",
-							systemTailscale.dnsName ?? systemTailscale.hostname,
-							systemTailscale.ipv4 ?? "—",
-						)}
-					/>
-				) : null}
 				<ValueRow
 					label={t("relayTailscale")}
 					description={description}
@@ -508,7 +508,7 @@ function TailscaleSection({ held, manage }: Parts) {
 					/>
 				) : null}
 			</RowList>
-			{showShareRelay && manage !== undefined ? (
+			{manage !== undefined ? (
 				<>
 					<RowHeading>{t("shareRelayHeading")}</RowHeading>
 					<RowNote>{t("shareRelayHelp")}</RowNote>

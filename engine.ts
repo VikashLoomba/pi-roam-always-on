@@ -145,6 +145,7 @@ export const Engine = alwaysOnPlugin.local("engine", {
 		setTailscaleHttps: method(obj({ enabled: bool() }), nul()),
 		startTailscale: method(obj({ hostname: opt(str()) }), nul()),
 		logoutTailscale: method(obj({}), nul()),
+		refreshLocalTailscale: method(obj({}), nul()),
 		switchRemoteRelay: method(obj({ id: str(), relay: RelayKind }), nul()),
 		cancelSwitch: method(obj({}), nul()),
 	},
@@ -571,6 +572,10 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 			},
 			logoutTailscale: async () => {
 				await links.value.logoutTailscale();
+				return null;
+			},
+			refreshLocalTailscale: async () => {
+				await links.value.refreshLocalTailscale();
 				return null;
 			},
 			switchRemoteRelay: async ({ id, relay }) => {
