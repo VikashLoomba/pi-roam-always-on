@@ -38,6 +38,8 @@ import {
 	RelaySwitch,
 	RemoteRow,
 	Setup,
+	SystemTailscale,
+	TailscaleClientMode,
 	TailscaleStatus,
 } from "./contract.ts";
 import { Links, NOTHING_SHOWN, type Shown } from "./links.ts";
@@ -83,7 +85,9 @@ const RelayPrefs = alwaysOnPlugin.document("relay-prefs", {
 	schema: obj({
 		shareRelay: RelayKind,
 		tailscaleHostname: str(),
-		remoteRelays: arr(obj({ id: str(), relay: RelayKind, httpsUrl: union([str(), nul()]) })),
+		remoteRelays: arr(
+			obj({ id: str(), relay: RelayKind, tsMode: opt(TailscaleClientMode), httpsUrl: union([str(), nul()]) }),
+		),
 	}),
 	version: 1,
 	persist: true,
@@ -97,6 +101,7 @@ export const Engine = alwaysOnPlugin.local("engine", {
 	params: {},
 	members: {
 		computer: Computer,
+		systemTailscale: SystemTailscale,
 		tailscale: TailscaleStatus,
 		shareRelay: RelayKind,
 		httpsHost: union([str(), nul()]),
@@ -177,7 +182,7 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 				});
 		};
 
-		const add = async (pairing: Pairing, ctx: Context): Promise<string> => {
+		const add = async (pairing: Pairing, ctx: Context, explicitTsMode?: TailscaleClientMode): Promise<string> => {
 			const thing = one.thing.value;
 			if (thing === "") throw new Error("the plugin is still starting; try again");
 			const computer = hashOf(pairing.address);
@@ -207,10 +212,14 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 				draft.remotes.push({ id, name, on: true, port, computer, secret });
 			}, ctx);
 			const relay = relayOf(pairing);
+			const tsMode =
+				relay === "tailscale"
+					? (explicitTsMode ?? (links.value.systemTailscale !== null ? "system" : "embedded"))
+					: undefined;
 			const httpsUrl = relay === "tailscale" && pairing.dnsName ? `https://${pairing.dnsName}` : null;
 			await relayPrefs.change((draft) => {
 				draft.remoteRelays = draft.remoteRelays.filter((each) => each.id !== id);
-				draft.remoteRelays.push({ id, relay, httpsUrl });
+				draft.remoteRelays.push({ id, relay, ...(tsMode === undefined ? {} : { tsMode }), httpsUrl });
 			}, ctx);
 			if (before !== undefined) await secrets.remove({ thing, token: before.secret as typeof secret }, ctx);
 			return name;
@@ -220,6 +229,7 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 			id: string,
 			pairing: Pairing,
 			httpsUrl: string | null,
+			tsMode: TailscaleClientMode | undefined,
 			ctx: Context,
 		): Promise<void> => {
 			const thing = one.thing.value;
@@ -239,9 +249,15 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 			const relay = relayOf(pairing);
 			const resolvedHttps =
 				relay === "tailscale" ? (httpsUrl ?? (pairing.dnsName ? `https://${pairing.dnsName}` : null)) : null;
+			const resolvedTsMode = relay === "tailscale" ? (tsMode ?? "embedded") : undefined;
 			await relayPrefs.change((draft) => {
 				draft.remoteRelays = draft.remoteRelays.filter((each) => each.id !== id);
-				draft.remoteRelays.push({ id, relay, httpsUrl: resolvedHttps });
+				draft.remoteRelays.push({
+					id,
+					relay,
+					...(resolvedTsMode === undefined ? {} : { tsMode: resolvedTsMode }),
+					httpsUrl: resolvedHttps,
+				});
 			}, ctx);
 			await secrets.remove({ thing, token: before.secret as typeof secret }, ctx);
 		};
@@ -316,8 +332,9 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 					letIn: (client) => letIn(client, BACKGROUND_CONTEXT),
 					commitServerSwitch: (args) => commitServerSwitch(args, BACKGROUND_CONTEXT),
 					setShareRelay: (relay) => setShareRelay(relay, BACKGROUND_CONTEXT),
-					add: (pairing) => add(pairing, BACKGROUND_CONTEXT),
-					replaceRemote: (id, pairing, httpsUrl) => replaceRemote(id, pairing, httpsUrl, BACKGROUND_CONTEXT),
+					add: (pairing, tsMode) => add(pairing, BACKGROUND_CONTEXT, tsMode),
+					replaceRemote: (id, pairing, httpsUrl, tsMode) =>
+						replaceRemote(id, pairing, httpsUrl, tsMode, BACKGROUND_CONTEXT),
 				});
 				await opened.open();
 				const hub = opened.hub;
@@ -353,19 +370,24 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 				// Without its thing there is no secret to read yet.
 				if (value.thing === "") return;
 				const shared = new Set(value.sharedRemotes);
-				const relayById = new Map(value.remoteRelays.map((each) => [each.id, each.relay]));
+				const relayMeta = new Map(value.remoteRelays.map((each) => [each.id, each]));
 				const remotes = value.links.remotes.filter(({ on }) => on);
 				void links.value.apply({
 					shareRelay: value.shareRelay,
 					tailscaleHostname: value.tailscaleHostname,
-					remotes: remotes.map(({ id, name, port, secret }) => ({
-						id,
-						name,
-						port,
-						secret,
-						shareMachine: shared.has(id),
-						relay: relayById.get(id) ?? "tailcat",
-					})),
+					remotes: remotes.map(({ id, name, port, secret }) => {
+						const meta = relayMeta.get(id);
+						const relay = meta?.relay ?? "tailcat";
+						return {
+							id,
+							name,
+							port,
+							secret,
+							shareMachine: shared.has(id),
+							relay,
+							tsMode: relay === "tailscale" ? (meta?.tsMode ?? "embedded") : undefined,
+						};
+					}),
 					clients: value.links.clients.map(({ key, hash }) => ({ key, hash })),
 				});
 			},
@@ -373,6 +395,7 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 
 		return {
 			computer: self.derive([shown], ([{ computer }]) => computer),
+			systemTailscale: self.derive([shown], ([{ systemTailscale }]) => systemTailscale),
 			tailscale: self.derive([shown], ([{ tailscale }]) => tailscale),
 			shareRelay: self.derive([relayPrefs], ([{ shareRelay }]) => shareRelay),
 			httpsHost: self.derive([shown], ([{ httpsHost }]) => httpsHost),
@@ -386,11 +409,13 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 					return remotes.map(({ id, name, on }) => {
 						const shareMachine = shared.has(id);
 						const meta = relayMeta.get(id);
+						const relay = meta?.relay ?? "tailcat";
 						return {
 							id,
 							name,
 							on,
-							relay: meta?.relay ?? "tailcat",
+							relay,
+							...(relay === "tailscale" ? { tsMode: meta?.tsMode ?? ("embedded" as const) } : {}),
 							httpsUrl: meta?.httpsUrl ?? null,
 							link: on ? (states[id] ?? { kind: "connecting" as const }) : { kind: "off" as const },
 							shareMachine,

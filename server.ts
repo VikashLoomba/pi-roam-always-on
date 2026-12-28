@@ -60,6 +60,7 @@ export default defineFacet((host) => {
 				};
 			return {
 				computer: () => engine.computer,
+				systemTailscale: () => engine.systemTailscale,
 				tailscale: () => engine.tailscale,
 				shareRelay: () => engine.shareRelay,
 				remotes: () => engine.remotes,

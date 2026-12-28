@@ -14,6 +14,8 @@ import type {
 	RelaySwitch,
 	RemotePi,
 	Setup,
+	SystemTailscale,
+	TailscaleClientMode,
 	TailscaleStatus,
 } from "./contract.ts";
 import { askLine, fields } from "./lines.ts";
@@ -21,6 +23,7 @@ import { hashOf, type Pairing, pairingCode, pairingOf, relayOf, tsNodeHostname }
 import { freePort, type LinkState, Remote, type RemoteTransport } from "./remote.ts";
 import { addressIn, GATE_PORT, GateServer, Share } from "./share.ts";
 import { type HostKeys, hostKeys, runScript, type Target, targetOf, trust, UnknownHost } from "./ssh.ts";
+import { detectSystemTailscale, type SystemTailscaleInfo } from "./system-tailscale.ts";
 import { ensureTailcat, genkey, Tailcat } from "./tailcat.ts";
 import { ensureTsHelper, TsNode, type TsServeStatus, type TsState } from "./ts-helper.ts";
 
@@ -29,6 +32,7 @@ const LOOK_MS = 60_000;
 const INSTALL_MS = 15 * 60_000;
 const LINES = 12;
 const SWITCH_TTL_MS = 10 * 60_000;
+const SYSTEM_TS_POLL_MS = 15_000;
 
 export type WantedRemote = {
 	readonly id: string;
@@ -37,6 +41,7 @@ export type WantedRemote = {
 	readonly secret: string;
 	readonly shareMachine: boolean;
 	readonly relay: RelayKind;
+	readonly tsMode: TailscaleClientMode | undefined;
 };
 export type WantedClient = { readonly key: string; readonly hash: string };
 export type Wanted = {
@@ -48,6 +53,7 @@ export type Wanted = {
 
 export type Shown = {
 	readonly computer: Computer;
+	readonly systemTailscale: SystemTailscale;
 	readonly tailscale: TailscaleStatus;
 	readonly httpsHost: string | null;
 	readonly extraHashes: readonly string[];
@@ -61,6 +67,7 @@ export type Shown = {
 
 export const NOTHING_SHOWN: Shown = {
 	computer: { kind: "starting" },
+	systemTailscale: { kind: "unavailable" },
 	tailscale: { kind: "off" },
 	httpsHost: null,
 	extraHashes: [],
@@ -93,14 +100,20 @@ export type LinksOptions = {
 	/** Sets this Pi's sharing relay (used when `setup.sh --relay ...` pairs this Pi). */
 	readonly setShareRelay: (relay: RelayKind) => Promise<void>;
 	/** Adds a remote; gives its name. */
-	readonly add: (pairing: Pairing) => Promise<string>;
+	readonly add: (pairing: Pairing, tsMode?: TailscaleClientMode) => Promise<string>;
 	/** Replaces an existing remote's pairing in place (same id, name, port and machine-sharing pref). */
-	readonly replaceRemote: (id: string, pairing: Pairing, httpsUrl: string | null) => Promise<void>;
+	readonly replaceRemote: (
+		id: string,
+		pairing: Pairing,
+		httpsUrl: string | null,
+		tsMode?: TailscaleClientMode,
+	) => Promise<void>;
 };
 
 type Running = { readonly made: string; close(): Promise<void> };
 type RunningRemote = Running & {
 	readonly relay: RelayKind;
+	readonly tsMode: TailscaleClientMode | undefined;
 	readonly clientKey: string;
 	readonly name: string;
 	setShareMachine(share: boolean): Promise<void>;
@@ -132,6 +145,8 @@ export class Links {
 	#tsStarting: Promise<TsNode> | undefined;
 	#tsHostname = "";
 	#tsWantedExplicit = false;
+	#systemTs: SystemTailscaleInfo | null = null;
+	#systemTsTimer: NodeJS.Timeout | undefined;
 	#pendingSwitch: PendingServerSwitch | undefined;
 	#line: Promise<void> = Promise.resolve();
 	#tools: Promise<Tools> | undefined;
@@ -150,6 +165,10 @@ export class Links {
 
 	get hub(): AgentHub | undefined {
 		return this.#hub;
+	}
+
+	get systemTailscale(): SystemTailscaleInfo | null {
+		return this.#systemTs;
 	}
 
 	async open(): Promise<void> {
@@ -179,11 +198,15 @@ export class Links {
 		});
 		this.#request();
 		void this.#ready().catch(() => {});
+		void this.#refreshSystemTailscale();
+		this.#systemTsTimer = setInterval(() => void this.#refreshSystemTailscale(), SYSTEM_TS_POLL_MS);
+		this.#systemTsTimer.unref();
 	}
 
 	async close(): Promise<void> {
 		this.#closed = true;
 		this.#closing.abort();
+		clearInterval(this.#systemTsTimer);
 		this.#watcher?.close();
 		this.#setup?.abort();
 		this.#switchAbort?.abort();
@@ -291,9 +314,11 @@ export class Links {
 		}
 
 		// Determine if this Pi needs its embedded Tailscale node running.
+		// Remote servers always use the embedded node for sharing; clients only need it when a remote uses `embedded` mode
+		// (i.e. local system Tailscale isn't used) or the user explicitly started it.
 		const wantTsShare = shareRelay === "tailscale" || this.#pendingSwitch?.relay === "tailscale";
-		const wantTsRemote = remotes.some((r) => r.relay === "tailscale");
-		const wantTs = wantTsShare || wantTsRemote || this.#tsWantedExplicit;
+		const wantTsEmbeddedRemote = remotes.some((r) => r.relay === "tailscale" && r.tsMode !== "system");
+		const wantTs = wantTsShare || wantTsEmbeddedRemote || this.#tsWantedExplicit;
 
 		if (wantTs) {
 			try {
@@ -354,20 +379,30 @@ export class Links {
 			let transport: RemoteTransport;
 			let clientKey: string;
 			if (relay === "tailscale") {
-				const node = await this.#ensureTsNode();
-				const st = node.state;
-				if (st.state !== "Running" || st.nodeKey === null) {
-					changed({
-						kind: "failed",
-						problem:
-							st.state === "NeedsLogin" || st.state === "NeedsMachineAuth"
-								? "Sign in this computer's embedded Tailscale node to connect."
-								: "Waiting for this computer's embedded Tailscale node…",
-					});
-					return;
+				if (remote.tsMode === "system") {
+					const sys = this.#systemTs ?? (await this.#refreshSystemTailscale());
+					if (sys === null) {
+						changed({ kind: "failed", problem: "Local Tailscale isn't running on this computer." });
+						return;
+					}
+					transport = { kind: "tailscale-direct" };
+					clientKey = sys.nodeKey;
+				} else {
+					const node = await this.#ensureTsNode();
+					const st = node.state;
+					if (st.state !== "Running" || st.nodeKey === null) {
+						changed({
+							kind: "failed",
+							problem:
+								st.state === "NeedsLogin" || st.state === "NeedsMachineAuth"
+									? "Sign in this computer's embedded Tailscale node to connect."
+									: "Waiting for this computer's embedded Tailscale node…",
+						});
+						return;
+					}
+					transport = { kind: "tailscale", node, forwardId: id };
+					clientKey = st.nodeKey;
 				}
-				transport = { kind: "tailscale", node, forwardId: id };
-				clientKey = st.nodeKey;
 			} else {
 				const { tailcat, key, keyFile } = await this.#ready();
 				transport = { kind: "tailcat", tailcat, key: keyFile };
@@ -393,6 +428,7 @@ export class Links {
 			this.#remotes.set(id, {
 				made: remoteIdentity(remote),
 				relay,
+				tsMode: relay === "tailscale" ? (remote.tsMode ?? "embedded") : undefined,
 				clientKey,
 				name,
 				setShareMachine: (share) => opened.setShareMachine(share),
@@ -404,6 +440,37 @@ export class Links {
 			changed({ kind: "failed", problem: (error as Error).message });
 			log(name, `failed: ${(error as Error).message}`);
 		}
+	}
+
+	// --- Local system Tailscale detection (client side) ---
+
+	async #refreshSystemTailscale(): Promise<SystemTailscaleInfo | null> {
+		if (this.#closed) return null;
+		const prevKey = this.#systemTs?.nodeKey ?? null;
+		const info = await detectSystemTailscale();
+		if (this.#closed) return null;
+		this.#systemTs = info;
+		const nextShown: SystemTailscale =
+			info === null
+				? { kind: "unavailable" }
+				: {
+						kind: "running",
+						hostname: info.hostname,
+						dnsName: info.dnsName,
+						ipv4: info.ipv4,
+						tailnet: info.tailnet,
+						nodeKey: info.nodeKey,
+						command: `curl -fsSL ${SCRIPT} | sh -s -- --relay tailscale --allow ${info.nodeKey} --name '${ownName()}'`,
+					};
+		if (JSON.stringify(this.#shown.systemTailscale) !== JSON.stringify(nextShown)) {
+			this.#show({ systemTailscale: nextShown });
+		}
+		if (info !== null && info.nodeKey !== prevKey) {
+			if (this.#wanted.remotes.some((r) => r.relay === "tailscale" && r.tsMode === "system")) {
+				void this.apply(this.#wanted);
+			}
+		}
+		return info;
 	}
 
 	// --- Embedded Tailscale node management ---
@@ -610,7 +677,8 @@ export class Links {
 	switchRemoteRelay(id: string, target: RelayKind): void {
 		const remote = this.#remotes.get(id);
 		if (remote === undefined) throw new Error("remote must be connected to switch its relay");
-		if (remote.relay === target) return;
+		// Allow tailcat <-> tailscale, AND allow migrating an embedded Tailscale remote to local system Tailscale.
+		if (remote.relay === target && !(target === "tailscale" && remote.tsMode === "embedded")) return;
 
 		this.#switchAbort?.abort();
 		const abort = new AbortController();
@@ -629,40 +697,51 @@ export class Links {
 			let remotePrepared = false;
 			let probeClose: (() => Promise<void>) | undefined;
 			try {
-				// 1. Prepare local relay on this computer (with interactive Tailscale login if needed).
+				// 1. Prepare local relay on this computer: automatically prefer local system Tailscale when running,
+				// falling back to the embedded node if no local Tailscale client is running.
 				showSwitch("preparing-local");
 				let newClientKey: string;
+				let tsMode: TailscaleClientMode | undefined;
 				let tsNode: TsNode | undefined;
 				let tailcatTools: Tools | undefined;
 
 				if (target === "tailscale") {
-					this.#tsWantedExplicit = true;
-					tsNode = await this.#ensureTsNode();
-					if (tsNode.state.state !== "Running" || tsNode.state.nodeKey === null) {
-						showSwitch("needs-local-login", tsNode.state.authUrl);
-						const started = Date.now();
-						while (tsNode.state.state !== "Running" || tsNode.state.nodeKey === null) {
-							if (signal.aborted) throw new Error("cancelled");
-							if (Date.now() - started > 5 * 60_000) {
-								throw new Error("timed out waiting for this computer to sign in to Tailscale");
-							}
+					const sys = await this.#refreshSystemTailscale();
+					if (sys !== null) {
+						newClientKey = sys.nodeKey;
+						tsMode = "system";
+					} else if (remote.relay === "tailscale" && remote.tsMode === "embedded") {
+						throw new Error("Local Tailscale isn't running on this computer.");
+					} else {
+						this.#tsWantedExplicit = true;
+						tsNode = await this.#ensureTsNode();
+						if (tsNode.state.state !== "Running" || tsNode.state.nodeKey === null) {
 							showSwitch("needs-local-login", tsNode.state.authUrl);
-							await tsNode
-								.waitFor(
-									(st) =>
-										(st.state === "Running" && st.nodeKey !== null) ||
-										(st.authUrl !== null &&
-											st.authUrl !==
-												(this.#shown.relaySwitch.kind === "working"
-													? this.#shown.relaySwitch.authUrl
-													: null)),
-									signal,
-									5_000,
-								)
-								.catch(() => tsNode?.state);
+							const started = Date.now();
+							while (tsNode.state.state !== "Running" || tsNode.state.nodeKey === null) {
+								if (signal.aborted) throw new Error("cancelled");
+								if (Date.now() - started > 5 * 60_000) {
+									throw new Error("timed out waiting for this computer to sign in to Tailscale");
+								}
+								showSwitch("needs-local-login", tsNode.state.authUrl);
+								await tsNode
+									.waitFor(
+										(st) =>
+											(st.state === "Running" && st.nodeKey !== null) ||
+											(st.authUrl !== null &&
+												st.authUrl !==
+													(this.#shown.relaySwitch.kind === "working"
+														? this.#shown.relaySwitch.authUrl
+														: null)),
+										signal,
+										5_000,
+									)
+									.catch(() => tsNode?.state);
+							}
 						}
+						newClientKey = tsNode.state.nodeKey;
+						tsMode = "embedded";
 					}
-					newClientKey = tsNode.state.nodeKey;
 				} else {
 					tailcatTools = await this.#ready();
 					newClientKey = tailcatTools.key;
@@ -698,33 +777,33 @@ export class Links {
 
 				// 3. Verify connectivity over the NEW relay's gate BEFORE committing.
 				showSwitch("verifying");
-				const probePort = await freePort(0);
-				if (target === "tailscale") {
+				let probeTarget: { readonly host: string; readonly port: number };
+				if (target === "tailscale" && tsMode === "system") {
+					probeTarget = { host: newPairing.address, port: GATE_PORT };
+				} else if (target === "tailscale") {
 					if (tsNode === undefined) throw new Error("Tailscale node missing");
+					const probePort = await freePort(0);
 					const probeId = `probe:${id}`;
 					await tsNode.forward(probeId, newPairing.address, [{ local: probePort, remote: GATE_PORT }]);
 					probeClose = async () => tsNode?.unforward(probeId);
+					probeTarget = { host: "127.0.0.1", port: probePort };
 				} else {
 					if (tailcatTools === undefined) throw new Error("tailcat missing");
+					const probePort = await freePort(0);
 					const proc = new Tailcat(
 						tailcatTools.tailcat,
 						["forward", `--key=${tailcatTools.keyFile}`, newPairing.address, `${probePort}:${GATE_PORT}`],
 						(line) => log(`${remoteName}-switch`, line),
 					);
 					probeClose = () => proc.close();
+					probeTarget = { host: "127.0.0.1", port: probePort };
 				}
 
 				let verified = false;
 				let lastErr = "no answer";
 				for (let attempt = 0; attempt < 20 && !signal.aborted; attempt++) {
 					try {
-						const st = fields(
-							await askLine(
-								{ host: "127.0.0.1", port: probePort },
-								{ token: newPairing.token, ask: "status" },
-								4_000,
-							),
-						);
+						const st = fields(await askLine(probeTarget, { token: newPairing.token, ask: "status" }, 4_000));
 						if (st.kind === "running" || st.kind === "starting") {
 							verified = true;
 							break;
@@ -739,7 +818,7 @@ export class Links {
 				// 4. Commit on the remote over the verified NEW relay, then replace local remote in-place.
 				showSwitch("committing");
 				await askLine(
-					{ host: "127.0.0.1", port: probePort },
+					probeTarget,
 					{
 						token: newPairing.token,
 						ask: "relay-commit",
@@ -747,10 +826,13 @@ export class Links {
 					},
 					15_000,
 				);
-				await probeClose();
-				probeClose = undefined;
+				if (probeClose !== undefined) {
+					await probeClose();
+					probeClose = undefined;
+				}
+				if (tsMode === "system") this.#tsWantedExplicit = false;
 
-				await this.#options.replaceRemote(id, newPairing, httpsUrl);
+				await this.#options.replaceRemote(id, newPairing, httpsUrl, tsMode);
 				if (!signal.aborted) this.#show({ relaySwitch: { kind: "idle" } });
 			} catch (error) {
 				if (probeClose !== undefined) await probeClose().catch(() => {});
@@ -958,12 +1040,20 @@ export class Links {
 				});
 			show();
 			let key: string;
+			let tsMode: TailscaleClientMode | undefined;
 			if (relay === "tailscale") {
-				const node = await this.#ensureTsNode();
-				if (node.state.state !== "Running" || node.state.nodeKey === null) {
-					throw new Error("Sign in this computer's embedded Tailscale node first.");
+				const sys = await this.#refreshSystemTailscale();
+				if (sys !== null) {
+					key = sys.nodeKey;
+					tsMode = "system";
+				} else {
+					const node = await this.#ensureTsNode();
+					if (node.state.state !== "Running" || node.state.nodeKey === null) {
+						throw new Error("Sign in this computer's embedded Tailscale node first.");
+					}
+					key = node.state.nodeKey;
+					tsMode = "embedded";
 				}
-				key = node.state.nodeKey;
 			} else {
 				key = (await this.#ready()).key;
 			}
@@ -990,7 +1080,7 @@ export class Links {
 			const out = await runScript(target, args, line, signal, INSTALL_MS);
 			const code = /^pairing-code (\S+)$/m.exec(out)?.[1];
 			if (code === undefined) throw new Error("the setup gave no pairing code");
-			const name = await this.#options.add(pairingOf(code));
+			const name = await this.#options.add(pairingOf(code), tsMode);
 			return { kind: "done", target: text, name };
 		});
 	}
@@ -1020,8 +1110,8 @@ export class Links {
 }
 
 /** What identifies a remote tunnel: everything except `shareMachine`, which toggles in place. */
-function remoteIdentity({ id, name, port, secret, relay }: WantedRemote): string {
-	return JSON.stringify({ id, name, port, secret, relay });
+function remoteIdentity({ id, name, port, secret, relay, tsMode }: WantedRemote): string {
+	return JSON.stringify({ id, name, port, secret, relay, tsMode });
 }
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {

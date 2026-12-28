@@ -25,6 +25,7 @@ import { PLUGIN_VERSION } from "./plugin.ts";
 /** What the part reads: its registration's `read` (`web.tsx`). */
 export const SETTINGS_READ = [
 	"computer",
+	"systemTailscale",
 	"tailscale",
 	"shareRelay",
 	"remotes",
@@ -61,11 +62,14 @@ function supportsRelaySwitch(version: string | null): boolean {
 }
 
 function Remotes({ held, manage }: Parts) {
-	const { remotes, relaySwitch } = held.data;
+	const { remotes, relaySwitch, systemTailscale } = held.data;
 	const action = useAction(held);
 	const { t } = useMessages(messages);
-	const standing = ({ link, relay }: RemoteRow): string => {
-		const via = t(relay === "tailscale" ? "relayViaTailscale" : "relayViaTailcat");
+	const standing = ({ link, relay, tsMode }: RemoteRow): string => {
+		const via =
+			relay === "tailscale"
+				? t(tsMode === "system" ? "relayViaTailscaleLocal" : "relayViaTailscaleEmbedded")
+				: t("relayViaTailcat");
 		const base =
 			link.kind === "connected"
 				? t("connected", link.port)
@@ -95,6 +99,11 @@ function Remotes({ held, manage }: Parts) {
 					remote.link.kind === "connected" &&
 					supportsRelaySwitch(remote.serverVersion) &&
 					!switching;
+				const canMigrateToLocalTs =
+					canSwitch &&
+					remote.relay === "tailscale" &&
+					remote.tsMode === "embedded" &&
+					systemTailscale.kind === "running";
 				const switchHere =
 					relaySwitch.kind !== "idle" && relaySwitch.remoteId === remote.id ? relaySwitch : undefined;
 				return (
@@ -129,6 +138,19 @@ function Remotes({ held, manage }: Parts) {
 												}
 											>
 												{t("updateRemote")}
+											</Button>
+										) : null}
+										{canMigrateToLocalTs ? (
+											<Button
+												hierarchy="secondary"
+												pending={action.pending}
+												onClick={() =>
+													void action.run((ctx) =>
+														manage.switchRemoteRelay({ id: remote.id, relay: "tailscale" }, ctx),
+													)
+												}
+											>
+												{t("useLocalTailscale")}
 											</Button>
 										) : null}
 										{canSwitch ? (
@@ -257,22 +279,27 @@ function SwitchStatusRow({
 }
 
 function AddRemote({ held, manage }: { readonly held: Held; readonly manage: Manage }) {
-	const { computer, tailscale } = held.data;
+	const { computer, systemTailscale, tailscale } = held.data;
 	const [relay, setRelay] = useState<RelayKind>("tailcat");
 	const [how, setHow] = useState<"ssh" | "command">("ssh");
 	const action = useAction(held);
 	const { t } = useMessages(messages);
 
+	const usingLocalTs = relay === "tailscale" && systemTailscale.kind === "running";
 	const ready =
-		relay === "tailcat" ? computer.kind === "ready" : tailscale.kind === "running" && tailscale.command !== "";
+		relay === "tailcat"
+			? computer.kind === "ready"
+			: usingLocalTs || (tailscale.kind === "running" && tailscale.command !== "");
 	const command =
 		relay === "tailcat"
 			? computer.kind === "ready"
 				? computer.command
 				: ""
-			: tailscale.kind === "running"
-				? tailscale.command
-				: "";
+			: usingLocalTs
+				? systemTailscale.command
+				: tailscale.kind === "running"
+					? tailscale.command
+					: "";
 
 	return (
 		<>
@@ -291,6 +318,11 @@ function AddRemote({ held, manage }: { readonly held: Held; readonly manage: Man
 			{relay === "tailcat" && computer.kind === "starting" ? <RowNote>{t("notReady")}</RowNote> : null}
 			{relay === "tailcat" && computer.kind === "failed" ? <ErrorLine text={computer.problem} /> : null}
 
+			{usingLocalTs ? (
+				<RowNote>
+					{t("localTsReady", systemTailscale.dnsName ?? systemTailscale.hostname, systemTailscale.ipv4 ?? "—")}
+				</RowNote>
+			) : null}
 			{relay === "tailscale" && !ready ? (
 				<TailscaleGate
 					tailscale={tailscale}
@@ -379,7 +411,7 @@ function TailscaleGate({
 }
 
 function TailscaleSection({ held, manage }: Parts) {
-	const { tailscale, shareRelay, clients } = held.data;
+	const { systemTailscale, tailscale, shareRelay, clients } = held.data;
 	const action = useAction(held);
 	const { t } = useMessages(messages);
 	const showShareRelay = clients.length > 0 || shareRelay === "tailscale" || tailscale.kind !== "off";
@@ -400,6 +432,16 @@ function TailscaleSection({ held, manage }: Parts) {
 			<RowHeading>{t("tsSection")}</RowHeading>
 			<RowNote>{t("tsSectionHelp")}</RowNote>
 			<RowList>
+				{systemTailscale.kind === "running" ? (
+					<ValueRow
+						label={t("localTsRow")}
+						description={t(
+							"localTsDetected",
+							systemTailscale.dnsName ?? systemTailscale.hostname,
+							systemTailscale.ipv4 ?? "—",
+						)}
+					/>
+				) : null}
 				<ValueRow
 					label={t("relayTailscale")}
 					description={description}

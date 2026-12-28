@@ -10,8 +10,9 @@ Choose one relay or the other — and switch an existing connected remote betwee
 
 - **Tailcat:** lightweight peer-to-peer tunnel over Tailscale's public relays with no Tailscale account. Requires
   `brew install tailcat` on macOS (downloaded automatically on Linux).
-- **Tailscale:** runs a dedicated embedded Tailscale (`tsnet`) node for each Pi (`always-on-ts`), separate from any
-  system Tailscale client, with interactive browser sign-in.
+- **Tailscale:** remote servers run a dedicated embedded Tailscale (`tsnet`) node (`always-on-ts`) with interactive
+  browser sign-in. On the client (e.g. your Mac), if a local Tailscale client is already running it is detected and
+  used automatically (no extra node on the client); otherwise the client falls back to its own embedded node.
   - Also exposes direct **tailnet-only HTTPS** (`https://<node>.<tailnet>.ts.net`) with automatic Tailscale Let's
     Encrypt certificates (requires MagicDNS + HTTPS enabled once in your Tailscale admin console), so any browser on
     your tailnet can open the remote Pi directly.

@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.0]
+
+- Automatically detect and use a locally running system Tailscale client (e.g. Tailscale.app on macOS or `tailscaled` on
+  Linux) on the client computer when connecting to remote Tailscale Pis, avoiding a second embedded Tailscale node on
+  the desktop client while remote servers keep their own dedicated embedded `tsnet` node.
+- Automatic fallback to the embedded `always-on-ts` node when no local Tailscale client is running.
+- One-click **Use local Tailscale** migration button on existing embedded-mode Tailscale remotes.
+
 ## [0.4.0]
 
 - New **Tailscale** relay option powered by a standalone Go `tsnet` helper (`tshelper/` → `always-on-ts`):

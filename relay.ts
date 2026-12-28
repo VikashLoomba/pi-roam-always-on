@@ -19,11 +19,13 @@ export function verified(headers: Headers, hashes: readonly string[]): { origin:
 	return /^http:\/\/(127\.0\.0\.1|localhost):\d{1,5}$/.test(origin) ? { origin } : undefined;
 }
 
+export type TunnelEndpoint = number | { readonly host: string; readonly port: number };
+
 export type ProxyOptions = {
 	/** The port browsers open, on loopback. */
 	readonly port: number;
-	/** tailcat's local end. */
-	readonly tunnel: number;
+	/** The tunnel's target: a loopback port number, or a direct `{ host, port }` endpoint (system Tailscale). */
+	readonly tunnel: TunnelEndpoint;
 	readonly token: string;
 	/** The shared Pi's own port now. */
 	readonly remotePort: () => number;
@@ -32,10 +34,12 @@ export type ProxyOptions = {
 /** Serves the shared Pi's page at `port`. */
 export async function openProxy(options: ProxyOptions): Promise<Server> {
 	const { port, tunnel } = options;
+	const targetHost = typeof tunnel === "number" ? "127.0.0.1" : tunnel.host;
+	const targetPort = typeof tunnel === "number" ? tunnel : tunnel.port;
 	const server = createServer((from, to) => {
 		const headers = marked(from, options);
 		if (headers === undefined) return void to.writeHead(403).end();
-		const onward = request({ host: "127.0.0.1", port: tunnel, method: from.method, path: from.url, headers });
+		const onward = request({ host: targetHost, port: targetPort, method: from.method, path: from.url, headers });
 		onward.once("response", (answer) => {
 			to.writeHead(answer.statusCode ?? 502, answer.statusMessage, answer.rawHeaders);
 			answer.pipe(to);
@@ -53,7 +57,7 @@ export async function openProxy(options: ProxyOptions): Promise<Server> {
 		client.on("error", () => client.destroy());
 		const headers = marked(from, options);
 		if (headers === undefined) return void client.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
-		const onward = connect(tunnel, "127.0.0.1", () => {
+		const onward = connect(targetPort, targetHost, () => {
 			const lines = [];
 			for (let at = 0; at < headers.length; at += 2) lines.push(`${headers[at]}: ${headers[at + 1]}`);
 			onward.write(`${from.method} ${from.url} HTTP/1.1\r\n${lines.join("\r\n")}\r\n\r\n`);

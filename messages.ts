@@ -36,8 +36,16 @@ export const messages = alwaysOnPlugin.messages({
 		relayTailscale: "Tailscale",
 		relayViaTailcat: "Tailcat",
 		relayViaTailscale: "Tailscale",
+		relayViaTailscaleLocal: "Tailscale (local)",
+		relayViaTailscaleEmbedded: "Tailscale (embedded)",
 		switchToTailscale: "Switch to Tailscale",
 		switchToTailcat: "Switch to Tailcat",
+		useLocalTailscale: "Use local Tailscale",
+		localTsReady: (node: string, ip: string) =>
+			`Using this computer's Tailscale (${node}, ${ip}). Remote servers still get their own dedicated Tailscale node.`,
+		localTsRow: "Local Tailscale",
+		localTsDetected: (node: string, ip: string) =>
+			`Running (${node}, ${ip}) — used automatically for remote connections`,
 		switchNeedsUpdate: "Update remote plugin to 0.4.0+ before switching relays.",
 		switchPreparingLocal: (relay: string) => `Preparing ${relay} on this computer…`,
 		switchNeedsLocalLogin: "Sign in this computer's embedded Tailscale node to continue switching:",

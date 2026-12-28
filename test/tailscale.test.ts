@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { answerLine } from "../lines.ts";
 import { hashOf, pairingCode, pairingOf, relayOf, tsNodeHostname } from "../pairing.ts";
 import { gateAnswer } from "../share.ts";
+import { parseSystemTailscaleStatus } from "../system-tailscale.ts";
 import { TsNode } from "../ts-helper.ts";
 
 test("Tailscale pairing codes round-trip cleanly alongside backwards-compatible tailcat codes", () => {
@@ -41,6 +42,53 @@ test("Tailscale pairing codes round-trip cleanly alongside backwards-compatible 
 	);
 	assert.throws(() => pairingOf(pairingCode({ ...tsPairing, address: "--bad" })), /no address/);
 	assert.throws(() => pairingOf(pairingCode({ ...tsPairing, dnsName: "bad host name" })), /invalid hostname/);
+});
+
+test("parseSystemTailscaleStatus extracts Running local Tailscale identity and rejects stopped/logged-out states", () => {
+	const key = `nodekey:${"a".repeat(64)}`;
+	const running = parseSystemTailscaleStatus(
+		JSON.stringify({
+			BackendState: "Running",
+			Self: {
+				PublicKey: key,
+				HostName: "MacBook Pro",
+				DNSName: "macbook-pro.tail123.ts.net.",
+				TailscaleIPs: ["100.96.1.2", "fd7a:115c:a1e0::1"],
+			},
+			CurrentTailnet: { Name: "example.github", MagicDNSEnabled: true },
+		}),
+	);
+	assert.deepEqual(running, {
+		nodeKey: key,
+		hostname: "MacBook Pro",
+		dnsName: "macbook-pro.tail123.ts.net",
+		ipv4: "100.96.1.2",
+		tailnet: "example.github",
+	});
+
+	// Without MagicDNS enabled, dnsName stays null while ipv4 and nodeKey still work.
+	const noMagic = parseSystemTailscaleStatus(
+		JSON.stringify({
+			BackendState: "Running",
+			Self: {
+				PublicKey: key,
+				HostName: "MacBook",
+				DNSName: "macbook.",
+				TailscaleIPs: ["100.96.1.2"],
+			},
+			CurrentTailnet: { Name: "example.github", MagicDNSEnabled: false },
+		}),
+	);
+	assert.equal(noMagic?.dnsName, null);
+	assert.equal(noMagic?.ipv4, "100.96.1.2");
+	assert.equal(noMagic?.nodeKey, key);
+
+	// Stopped or NeedsLogin returns null.
+	assert.equal(
+		parseSystemTailscaleStatus(JSON.stringify({ BackendState: "Stopped", Self: { PublicKey: key } })),
+		null,
+	);
+	assert.equal(parseSystemTailscaleStatus("not json"), null);
 });
 
 test("tsNodeHostname prefixes pi- once and stays DNS-label safe", () => {

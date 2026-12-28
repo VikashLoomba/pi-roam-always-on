@@ -35,7 +35,8 @@ const MAX_SOCKET_PATH = 103;
 
 export type RemoteTransport =
 	| { readonly kind: "tailcat"; readonly tailcat: string; readonly key: string }
-	| { readonly kind: "tailscale"; readonly node: TsNode; readonly forwardId: string };
+	| { readonly kind: "tailscale"; readonly node: TsNode; readonly forwardId: string }
+	| { readonly kind: "tailscale-direct" };
 
 export type RemoteOptions = {
 	/** The entry's name in the app. */
@@ -71,8 +72,8 @@ type TunnelHandle = {
 
 type Link = {
 	readonly tunnel: TunnelHandle;
-	readonly gate: number;
-	readonly agent: number;
+	readonly gate: { readonly host: string; readonly port: number };
+	readonly agent: { readonly host: string; readonly port: number };
 	readonly port: number;
 	readonly proxy: HttpServer;
 	readonly sockets: readonly Server[];
@@ -149,55 +150,76 @@ export class Remote {
 		changed({ kind: "connecting" });
 		await ownFolder(this.#dir);
 		const port = await freePort(this.#options.port).catch(() => freePort(0));
-		const page = await freePort(0);
-		const gate = await freePort(0);
-		const agent = await freePort(0);
-		const proxy = await openProxy({
-			port,
-			tunnel: page,
-			token: pairing.token,
-			remotePort: () => this.#remotePort,
-		});
+		let proxy: HttpServer;
 		let tunnel: TunnelHandle;
-		try {
-			if (transport.kind === "tailcat") {
-				const args = [
-					"forward",
-					`--key=${transport.key}`,
-					pairing.address,
-					`${page}:${PAGE_PORT}`,
-					`${gate}:${GATE_PORT}`,
-					`${agent}:${AGENT_PORT}`,
-				];
-				const proc = new Tailcat(transport.tailcat, args, log);
-				tunnel = {
-					pid: () => proc.pid,
-					restart: () => proc.restart(),
-					close: () => proc.close(),
-				};
-			} else {
-				const mappings = [
-					{ local: page, remote: PAGE_PORT },
-					{ local: gate, remote: GATE_PORT },
-					{ local: agent, remote: AGENT_PORT },
-				];
-				await transport.node.forward(transport.forwardId, pairing.address, mappings);
-				tunnel = {
-					pid: () => transport.node.pid,
-					restart: () => {
-						void transport.node.forward(transport.forwardId, pairing.address, mappings).catch(() => {});
-					},
-					close: async () => {
-						transport.node.unforward(transport.forwardId);
-					},
-				};
+		let gateTarget: { readonly host: string; readonly port: number };
+		let agentTarget: { readonly host: string; readonly port: number };
+		if (transport.kind === "tailscale-direct") {
+			proxy = await openProxy({
+				port,
+				tunnel: { host: pairing.address, port: PAGE_PORT },
+				token: pairing.token,
+				remotePort: () => this.#remotePort,
+			});
+			gateTarget = { host: pairing.address, port: GATE_PORT };
+			agentTarget = { host: pairing.address, port: AGENT_PORT };
+			tunnel = {
+				pid: () => undefined,
+				restart: () => {},
+				close: async () => {},
+			};
+		} else {
+			const page = await freePort(0);
+			const gate = await freePort(0);
+			const agent = await freePort(0);
+			proxy = await openProxy({
+				port,
+				tunnel: page,
+				token: pairing.token,
+				remotePort: () => this.#remotePort,
+			});
+			gateTarget = { host: "127.0.0.1", port: gate };
+			agentTarget = { host: "127.0.0.1", port: agent };
+			try {
+				if (transport.kind === "tailcat") {
+					const args = [
+						"forward",
+						`--key=${transport.key}`,
+						pairing.address,
+						`${page}:${PAGE_PORT}`,
+						`${gate}:${GATE_PORT}`,
+						`${agent}:${AGENT_PORT}`,
+					];
+					const proc = new Tailcat(transport.tailcat, args, log);
+					tunnel = {
+						pid: () => proc.pid,
+						restart: () => proc.restart(),
+						close: () => proc.close(),
+					};
+				} else {
+					const mappings = [
+						{ local: page, remote: PAGE_PORT },
+						{ local: gate, remote: GATE_PORT },
+						{ local: agent, remote: AGENT_PORT },
+					];
+					await transport.node.forward(transport.forwardId, pairing.address, mappings);
+					tunnel = {
+						pid: () => transport.node.pid,
+						restart: () => {
+							void transport.node.forward(transport.forwardId, pairing.address, mappings).catch(() => {});
+						},
+						close: async () => {
+							transport.node.unforward(transport.forwardId);
+						},
+					};
+				}
+			} catch (error) {
+				closeProxy(proxy);
+				throw error;
 			}
-		} catch (error) {
-			closeProxy(proxy);
-			throw error;
 		}
 		const sockets: Server[] = [];
-		this.#link = { tunnel, gate, agent, port, proxy, sockets };
+		this.#link = { tunnel, gate: gateTarget, agent: agentTarget, port, proxy, sockets };
 		try {
 			for (const [file, answer] of [
 				["server.sock", (request: unknown) => this.#serverAnswer(request)],
@@ -221,7 +243,7 @@ export class Remote {
 		if (link === undefined || this.#agent !== undefined || !this.#shareMachine) return;
 		const { pairing, clientKey, computerName, daemon, machineChanged } = this.#options;
 		this.#agent = new AgentClient({
-			target: { host: "127.0.0.1", port: link.agent },
+			target: link.agent,
 			token: pairing.token,
 			key: clientKey,
 			name: computerName,
@@ -306,7 +328,7 @@ export class Remote {
 
 	#ask(ask: string, args?: unknown, ms = ASK_MS): Promise<unknown> {
 		if (this.#link === undefined) throw new Error("not connected");
-		const to = { host: "127.0.0.1", port: this.#link.gate };
+		const to = this.#link.gate;
 		const body =
 			args === undefined
 				? { token: this.#options.pairing.token, ask }

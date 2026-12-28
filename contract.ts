@@ -28,6 +28,24 @@ export { messages } from "./messages.ts";
 export const RelayKind = oneOf("tailcat", "tailscale");
 export type RelayKind = Static<typeof RelayKind>;
 
+export const TailscaleClientMode = oneOf("system", "embedded");
+export type TailscaleClientMode = Static<typeof TailscaleClientMode>;
+
+/** Local system Tailscale client (e.g. Tailscale.app on macOS or tailscaled on Linux), when running. */
+export const SystemTailscale = union([
+	obj({ kind: lit("unavailable") }),
+	obj({
+		kind: lit("running"),
+		hostname: str(),
+		dnsName: union([str(), nul()]),
+		ipv4: union([str(), nul()]),
+		tailnet: union([str(), nul()]),
+		nodeKey: str(),
+		command: str(),
+	}),
+]);
+export type SystemTailscale = Static<typeof SystemTailscale>;
+
 /** How a remote's link stands: `off` when the owner disconnected it. */
 export const LinkNow = union([
 	obj({ kind: oneOf("off", "connecting", "paused") }),
@@ -43,6 +61,8 @@ export const RemoteRow = obj({
 	name: str(),
 	on: bool(),
 	relay: RelayKind,
+	/** How this computer dials a Tailscale remote: `"system"` (local Tailscale client) or `"embedded"` (`always-on-ts`). */
+	tsMode: opt(TailscaleClientMode),
 	/** Direct tailnet HTTPS address (`https://<node>.<tailnet>.ts.net`), when using Tailscale with HTTPS enabled. */
 	httpsUrl: union([str(), nul()]),
 	link: LinkNow,
@@ -141,6 +161,7 @@ export const AlwaysOnKind = alwaysOnPlugin.thing("remotes", {
 	input: obj({}),
 	state: {
 		computer: Computer,
+		systemTailscale: SystemTailscale,
 		tailscale: TailscaleStatus,
 		shareRelay: RelayKind,
 		remotes: arr(RemoteRow),
@@ -186,6 +207,7 @@ export const AlwaysOnKind = alwaysOnPlugin.thing("remotes", {
 			for: "people",
 			gives: [
 				"computer",
+				"systemTailscale",
 				"tailscale",
 				"shareRelay",
 				"remotes",
