@@ -15,15 +15,17 @@ PLUGIN=vikash.always-on
 
 usage() {
 	cat <<'EOF'
-Usage: setup.sh --allow <key> [--name <text>] [--pi <name>] [--port <n>] [--no-boot]
+Usage: setup.sh --allow <key> [--relay <tailcat|tailscale>] [--name <text>] [--pi <name>] [--port <n>] [--ts-hostname <name>] [--no-boot]
        setup.sh --list
 
-  --allow    the key of the computer to let in, as its always-on plugin shows it (nodekey:...)
-  --name     what to call that computer here
-  --pi       the Pi to use; made when there is none of that name (default: the one that runs, else "default")
-  --port     the port for a Pi this starts
-  --no-boot  don't start a Pi this started when this computer starts; one that ran already is left as it is
-  --list     print this computer's Pis and change nothing
+  --allow        the key of the computer to let in, as its always-on plugin shows it (nodekey:...)
+  --relay        which relay to use: tailcat (default) or tailscale
+  --name         what to call that computer here
+  --pi           the Pi to use; made when there is none of that name (default: the one that runs, else "default")
+  --port         the port for a Pi this starts
+  --ts-hostname  requested Tailscale node hostname when using --relay tailscale
+  --no-boot      don't start a Pi this started when this computer starts; one that ran already is left as it is
+  --list         print this computer's Pis and change nothing
 EOF
 }
 
@@ -35,13 +37,15 @@ die() {
 need() { [ "$1" -ge 2 ] || die "$2 needs a value"; }
 
 main() {
-	allow='' label='' pi='' port='' boot=1 list=0 started=0
+	allow='' relay=tailcat label='' pi='' port='' ts_hostname='' boot=1 list=0 started=0
 	while [ $# -gt 0 ]; do
 		case "$1" in
 			--allow) need $# "$1"; allow=$2; shift 2 ;;
+			--relay) need $# "$1"; relay=$2; shift 2 ;;
 			--name) need $# "$1"; label=$2; shift 2 ;;
 			--pi) need $# "$1"; pi=$2; shift 2 ;;
 			--port) need $# "$1"; port=$2; shift 2 ;;
+			--ts-hostname) need $# "$1"; ts_hostname=$2; shift 2 ;;
 			--no-boot) boot=0; shift ;;
 			--list) list=1; shift ;;
 			-h | --help) usage; exit 0 ;;
@@ -59,8 +63,10 @@ main() {
 	fi
 
 	printf '%s\n' "$allow" | grep -Eq '^nodekey:[0-9a-f]{64}$' || die "--allow needs a key like nodekey:<64 hex digits>"
+	case "$relay" in tailcat | tailscale) ;; *) die "--relay takes tailcat or tailscale" ;; esac
 	case "$pi" in *[!a-z0-9-]* | -*) die "--pi takes lowercase letters, digits and dashes" ;; esac
 	case "$port" in *[!0-9]*) die "--port takes a number" ;; esac
+	case "$ts_hostname" in *[!a-z0-9-]* | -*) die "--ts-hostname takes lowercase letters, digits and dashes" ;; esac
 	label=$(printf '%s' "$label" | tr -cd 'A-Za-z0-9 ._-' | cut -c1-60)
 
 	install_roam
@@ -158,20 +164,39 @@ pair() {
 	id=$$-$(date +%s)
 	umask 077
 	mkdir -p "$dir"
-	printf '{"id":"%s","key":"%s","name":"%s"}\n' "$id" "$allow" "$label" >"$dir/pair-request.new"
+	if [ -n "$ts_hostname" ]; then
+		printf '{"id":"%s","relay":"%s","key":"%s","name":"%s","hostname":"%s"}\n' "$id" "$relay" "$allow" "$label" "$ts_hostname" >"$dir/pair-request.new"
+	else
+		printf '{"id":"%s","relay":"%s","key":"%s","name":"%s"}\n' "$id" "$relay" "$allow" "$label" >"$dir/pair-request.new"
+	fi
 	mv "$dir/pair-request.new" "$dir/pair-request.json"
-	say "waiting for the plugin (it may download tailcat first)"
+	if [ "$relay" = tailscale ]; then
+		say "waiting for the plugin (starting embedded Tailscale node)"
+		limit=300
+	else
+		say "waiting for the plugin (it may download tailcat first)"
+		limit=180
+	fi
 	tries=0
+	shown_auth=''
 	while [ ! -f "$dir/pair-answer-$id" ]; do
+		if [ -f "$dir/pair-auth-$id" ]; then
+			auth_url=$(cat "$dir/pair-auth-$id" 2>/dev/null || true)
+			if [ -n "$auth_url" ] && [ "$auth_url" != "$shown_auth" ]; then
+				shown_auth=$auth_url
+				say "open this link to sign this Pi in to Tailscale:"
+				printf 'tailscale-auth-url %s\n' "$auth_url" >&2
+			fi
+		fi
 		tries=$((tries + 1))
-		if [ "$tries" -ge 180 ]; then
-			rm -f "$dir/pair-request.json"
-			die "the plugin didn't answer in 3 minutes; see $(pi-roam paths --pi "$pi" </dev/null | sed -n 's/^log  *//p')"
+		if [ "$tries" -ge "$limit" ]; then
+			rm -f "$dir/pair-request.json" "$dir/pair-auth-$id"
+			die "the plugin didn't answer in time; see $(pi-roam paths --pi "$pi" </dev/null | sed -n 's/^log  *//p')"
 		fi
 		sleep 1
 	done
 	answer=$(cat "$dir/pair-answer-$id")
-	rm -f "$dir/pair-answer-$id"
+	rm -f "$dir/pair-answer-$id" "$dir/pair-auth-$id"
 	case "$answer" in
 		"ok "*) code=${answer#ok } ;;
 		*) die "the plugin refused: ${answer#error }" ;;

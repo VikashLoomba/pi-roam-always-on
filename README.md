@@ -1,49 +1,67 @@
 # Always-on Pi
 
-Use a Pi that runs on another computer from the desktop app, over [tailcat](https://github.com/tailscale/tailcat),
-without Radius. The remote Pi shows in the app's list of Pis. Its sessions and agents run on that computer, whether or
-not this one is on.
+Use a Pi that runs on another computer from the desktop app, over [tailcat](https://github.com/tailscale/tailcat) or
+an embedded [Tailscale](https://tailscale.com) (`tsnet`) node, without Radius. The remote Pi shows in the app's list of
+Pis. Its sessions and agents run on that computer, whether or not this one is on.
+
+## Relays
+
+Choose one relay or the other — and switch an existing connected remote between them at any time from Settings:
+
+- **Tailcat:** lightweight peer-to-peer tunnel over Tailscale's public relays with no Tailscale account. Requires
+  `brew install tailcat` on macOS (downloaded automatically on Linux).
+- **Tailscale:** runs a dedicated embedded Tailscale (`tsnet`) node for each Pi (`always-on-ts`), separate from any
+  system Tailscale client, with interactive browser sign-in.
+  - Also exposes direct **tailnet-only HTTPS** (`https://<node>.<tailnet>.ts.net`) with automatic Tailscale Let's
+    Encrypt certificates (requires MagicDNS + HTTPS enabled once in your Tailscale admin console), so any browser on
+    your tailnet can open the remote Pi directly.
+  - Switching an existing remote between Tailcat and Tailscale happens live over the authenticated gate: the new relay
+    is prepared, signed in, and verified before cutting over in place (keeping the remote's name, port, and machine
+    sharing setting) and stopping the previous relay.
 
 ## Set up
 
-On your Mac, run `brew install tailcat`. Then install the plugin from Pi's Plugins tab, with this source:
+Install the plugin from Pi's Plugins tab, with this source:
 
 ```text
 git:github.com/VikashLoomba/pi-roam-always-on
 ```
 
-Then open **Always-on Pi** in Global's settings and add the other computer, in one of two ways:
+If using **Tailcat** on a Mac, also run `brew install tailcat`.
+
+Then open **Always-on Pi** in Global's settings, choose **Tailcat** or **Tailscale**, and add the other computer in one
+of two ways:
 
 - **Over SSH.** Type `user@host`. The plugin shows the Pis there; choose one, or let it start one. It uses your own SSH
-  setup and asks for no password, so a key must work already.
-- **With a command.** Run the shown command on the other computer and paste the pairing code it prints.
+  setup and asks for no password, so a key must work already. With Tailscale, the remote Pi's interactive login link
+  appears right in the setup view.
+- **With a command.** Run the shown command on the other computer (with Tailscale, open the printed sign-in link) and
+  paste the pairing code it prints.
 
 Both run [`setup.sh`](setup.sh) there. It installs Pi Roam if it is missing, starts a Pi or takes a running one,
-installs this plugin in it, and lets your Mac in. The plugin there downloads its own tailcat (a pinned release, checked
-by its SHA-256) and makes its own keys. A Pi that ran already keeps
-the way it starts; one that setup starts also starts with the computer, where there is a systemd user session.
+installs this plugin in it, and lets your Mac in. A Pi that ran already keeps the way it starts; one that setup starts
+also starts with the computer, where there is a systemd user session.
 
-The other computer needs Linux (x64, arm64 or armv7) with `curl`, `git` and `tar`. A Mac works too once tailcat is
-installed there with Homebrew.
+The other computer needs Linux (`x64` or `arm64`; `armv7` is also supported for tailcat) with `curl`, `git` and `tar`.
+A Mac works too.
 
 The remote Pi has its own sessions, settings and model sign-ins: sign in to a model there once.
 
 ## Share this computer as a machine
 
 In **Global → Settings → Always-on Pi** on the desktop app, turn on **Share this computer as a machine** under a remote
-Pi. The desktop app opens a reverse `pi-env` channel over the existing tailcat tunnel (port 82), and the remote Pi adds
-this computer to its **Machines** list (`vikash.always-on.machine`) so sessions there can run tools, terminals and
-Files on it while the desktop app is open. Revoking the computer on the remote Pi disconnects it and removes its
-machine.
+Pi. The desktop app opens a reverse `pi-env` channel over the active tunnel (port 82), and the remote Pi adds this
+computer to its **Machines** list (`vikash.always-on.machine`) so sessions there can run tools, terminals and Files on
+it while the desktop app is open. Revoking the computer on the remote Pi disconnects it and removes its machine.
 
 ## Security
 
 - A pairing code is a secret. With your Mac's key it makes its holder an owner of the remote Pi. Your Mac keeps it in
   Pi's secrets; the remote keeps only a hash of its token.
-- Only the Macs let in can connect. Each has its own token; revoke one in the remote Pi's own **Always-on Pi** settings.
+- Only the paired computers can reach ports 80/81/82 (enforced by Tailcat allowlist or Tailscale `WhoIs` peer nodekey
+  verification, plus per-client tokens). With Tailscale HTTPS on port 443, access is restricted to your tailnet and
+  guarded by Pi Roam's own authentication.
 - Only owners can change these settings.
-- tailcat meets through Tailscale's public, rate-limited relays, and goes direct when it can. Traffic is encrypted end
-  to end either way.
 
 ## How it behaves
 
@@ -60,3 +78,7 @@ one is kept as `package.dev.json`. In a clone, copy it to `package.json` (ignore
 `package-lock.json`, then run `npm install --ignore-scripts`, `npm run check` and `npm test`.
 
 `setup.sh` travels in the plugin as `script.ts`: run `npm run script` after changing it.
+
+The standalone Go `tsnet` helper lives in `tshelper/`. Build and install it locally for development with
+`npm run ts-helper` (or set `ALWAYS_ON_TS_BIN=/path/to/always-on-ts`). Release tarballs are built by
+`.github/workflows/release-ts-helper.yml` on `ts-helper-v*` tags.

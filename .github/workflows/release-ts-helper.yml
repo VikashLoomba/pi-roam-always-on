@@ -1,0 +1,57 @@
+name: Release always-on-ts helper
+
+on:
+  push:
+    tags:
+      - "ts-helper-v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 0.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tshelper/go.mod
+      - name: Cross-compile static binaries
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          VERSION="${INPUT_VERSION:-${TAG_NAME#ts-helper-v}}"
+          mkdir -p dist
+          cd tshelper
+          for target in "darwin arm64" "darwin amd64" "linux amd64" "linux arm64"; do
+            set -- $target
+            GOOS="$1" GOARCH="$2" CGO_ENABLED=0 \
+              go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" \
+              -o "../dist/always-on-ts" .
+            chmod 755 "../dist/always-on-ts"
+            tar -czf "../dist/always-on-ts_${VERSION}_${1}_${2}.tar.gz" -C ../dist always-on-ts
+            rm -f "../dist/always-on-ts"
+          done
+          cd ../dist
+          sha256sum always-on-ts_*.tar.gz > checksums.txt
+          cat checksums.txt
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          VERSION="${INPUT_VERSION:-${TAG_NAME#ts-helper-v}}"
+          TAG="ts-helper-v${VERSION}"
+          gh release create "$TAG" dist/always-on-ts_*.tar.gz dist/checksums.txt \
+            --title "always-on-ts v${VERSION}" \
+            --notes "Standalone Go tsnet helper binaries for pi-roam-always-on." \
+            --latest=false || \
+          gh release upload "$TAG" dist/always-on-ts_*.tar.gz dist/checksums.txt --clobber

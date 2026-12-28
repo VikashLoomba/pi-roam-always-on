@@ -1,6 +1,6 @@
-// The one always-on thing of a Pi: the remote Pis it shows in the desktop app, the computers it lets in, and the setup
-// of a new remote. People only, at Admin; what changes it is the owner's (`server.ts`): a pairing makes its holder an
-// owner, and a setup runs ssh as this computer's user.
+// The one always-on thing of a Pi: the remote Pis it shows in the desktop app, the computers it lets in, the embedded
+// Tailscale node, and the setup / relay switching of remotes. People only, at Admin; what changes it is the owner's
+// (`server.ts`): a pairing makes its holder an owner, and a setup runs ssh as this computer's user.
 
 import {
 	arr,
@@ -25,6 +25,9 @@ import { alwaysOnPlugin } from "./plugin.ts";
 
 export { messages } from "./messages.ts";
 
+export const RelayKind = oneOf("tailcat", "tailscale");
+export type RelayKind = Static<typeof RelayKind>;
+
 /** How a remote's link stands: `off` when the owner disconnected it. */
 export const LinkNow = union([
 	obj({ kind: oneOf("off", "connecting", "paused") }),
@@ -39,6 +42,9 @@ export const RemoteRow = obj({
 	id: str(),
 	name: str(),
 	on: bool(),
+	relay: RelayKind,
+	/** Direct tailnet HTTPS address (`https://<node>.<tailnet>.ts.net`), when using Tailscale with HTTPS enabled. */
+	httpsUrl: union([str(), nul()]),
 	link: LinkNow,
 	shareMachine: bool(),
 	machineLink: MachineLinkState,
@@ -50,13 +56,33 @@ export type RemoteRow = Static<typeof RemoteRow>;
 export const ClientRow = obj({ key: str(), name: str(), addedAt: EpochMs, online: bool() });
 export type ClientRow = Static<typeof ClientRow>;
 
-/** This computer's side of a pairing: its tailcat key, or why it has none. */
+/** This computer's tailcat readiness: its client key, or why it has none. */
 export const Computer = union([
 	obj({ kind: lit("starting") }),
 	obj({ kind: lit("ready"), key: str(), command: str() }),
 	obj({ kind: lit("failed"), problem: str() }),
 ]);
 export type Computer = Static<typeof Computer>;
+
+/** This Pi's embedded Tailscale (`tsnet`) node status. */
+export const TailscaleStatus = union([
+	obj({ kind: lit("off") }),
+	obj({ kind: lit("starting") }),
+	obj({ kind: lit("needsLogin"), hostname: str(), authUrl: union([str(), nul()]) }),
+	obj({
+		kind: lit("running"),
+		hostname: str(),
+		dnsName: union([str(), nul()]),
+		ipv4: union([str(), nul()]),
+		httpsUrl: union([str(), nul()]),
+		httpsNote: union([str(), nul()]),
+		tailnet: union([str(), nul()]),
+		nodeKey: union([str(), nul()]),
+		command: str(),
+	}),
+	obj({ kind: lit("failed"), problem: str() }),
+]);
+export type TailscaleStatus = Static<typeof TailscaleStatus>;
 
 export const RemotePi = obj({ name: str(), running: bool(), port: union([int(), nul()]) });
 export type RemotePi = Static<typeof RemotePi>;
@@ -68,11 +94,33 @@ export const Setup = union([
 	/** ssh doesn't know the computer yet: its keys' fingerprints for the owner to check. */
 	obj({ kind: lit("unknownHost"), target: str(), fingerprints: arr(str()) }),
 	obj({ kind: lit("choose"), target: str(), installed: bool(), pis: arr(RemotePi) }),
-	obj({ kind: lit("running"), target: str(), lines: arr(str()) }),
+	obj({ kind: lit("running"), target: str(), lines: arr(str()), authUrl: opt(str()) }),
 	obj({ kind: lit("failed"), target: str(), problem: str(), lines: arr(str()) }),
 	obj({ kind: lit("done"), target: str(), name: str() }),
 ]);
 export type Setup = Static<typeof Setup>;
+
+/** Switching an existing connected remote between tailcat and Tailscale over its gate. */
+export const RelaySwitch = union([
+	obj({ kind: lit("idle") }),
+	obj({
+		kind: lit("working"),
+		remoteId: str(),
+		remoteName: str(),
+		target: RelayKind,
+		phase: oneOf(
+			"preparing-local",
+			"needs-local-login",
+			"preparing-remote",
+			"needs-remote-login",
+			"verifying",
+			"committing",
+		),
+		authUrl: union([str(), nul()]),
+	}),
+	obj({ kind: lit("failed"), remoteId: str(), target: RelayKind, problem: str() }),
+]);
+export type RelaySwitch = Static<typeof RelaySwitch>;
 
 /** A paired client computer exposed in this Pi's Machines list (`pi.environments.machine`). */
 export const AlwaysOnMachine = alwaysOnPlugin.thing("machine", {
@@ -91,7 +139,15 @@ export const AlwaysOnKind = alwaysOnPlugin.thing("remotes", {
 	version: 1,
 	seed: { name: "Always-on Pi", input: {} },
 	input: obj({}),
-	state: { computer: Computer, remotes: arr(RemoteRow), clients: arr(ClientRow), setup: Setup },
+	state: {
+		computer: Computer,
+		tailscale: TailscaleStatus,
+		shareRelay: RelayKind,
+		remotes: arr(RemoteRow),
+		clients: arr(ClientRow),
+		setup: Setup,
+		relaySwitch: RelaySwitch,
+	},
 	methods: {
 		/** Adds the remote a pairing code names, or renews it when that computer's is there; answers its name. */
 		pair: method(obj({ code: str({ min: 1, max: 4000 }) }), str()),
@@ -109,10 +165,20 @@ export const AlwaysOnKind = alwaysOnPlugin.thing("remotes", {
 		look: method(obj({ target: str({ min: 1, max: 300 }) }), nul()),
 		/** Records the shown keys of an unknown computer as known, and looks again. */
 		trustHost: method(obj({}), nul()),
-		/** Sets the looked-at computer up with its Pi `pi`; without one, the script's own choice. */
-		install: method(obj({ pi: opt(str({ max: 41 })) }), nul()),
+		/** Sets the looked-at computer up with its Pi `pi` and chosen `relay`; without one, defaults apply. */
+		install: method(obj({ pi: opt(str({ max: 41 })), relay: opt(RelayKind) }), nul()),
 		/** Ends the setup under way, or clears what the last one left. */
 		cancelSetup: method(obj({}), nul()),
+		/** Chooses which relay this Pi uses to share itself (`tailcat` or `tailscale`). */
+		setShareRelay: method(obj({ relay: RelayKind }), nul()),
+		/** Starts this Pi's embedded Tailscale node (for interactive login or hosting). */
+		startTailscale: method(obj({ hostname: opt(str({ max: 63 })) }), nul()),
+		/** Signs out and stops this Pi's embedded Tailscale node. */
+		logoutTailscale: method(obj({}), nul()),
+		/** Switches an existing connected remote `id` between `tailcat` and `tailscale` over its gate. */
+		switchRemoteRelay: method(obj({ id: str(), relay: RelayKind }), nul()),
+		/** Cancels an in-progress relay switch or dismisses a switch failure. */
+		cancelSwitch: method(obj({}), nul()),
 	},
 	ticks: {
 		manage: {
@@ -120,9 +186,12 @@ export const AlwaysOnKind = alwaysOnPlugin.thing("remotes", {
 			for: "people",
 			gives: [
 				"computer",
+				"tailscale",
+				"shareRelay",
 				"remotes",
 				"clients",
 				"setup",
+				"relaySwitch",
 				"pair",
 				"setOn",
 				"setShareMachine",
@@ -133,6 +202,11 @@ export const AlwaysOnKind = alwaysOnPlugin.thing("remotes", {
 				"trustHost",
 				"install",
 				"cancelSetup",
+				"setShareRelay",
+				"startTailscale",
+				"logoutTailscale",
+				"switchRemoteRelay",
+				"cancelSwitch",
 			],
 		},
 	},

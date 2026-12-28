@@ -2,6 +2,6 @@
 	"root": true,
 	"extends": ["@earendil-works/pi-roam/biome.plugin.json"],
 	"files": {
-		"includes": ["**", "!package-lock.dev.json"]
+		"includes": ["**", "!package-lock.dev.json", "!tshelper"]
 	}
 }

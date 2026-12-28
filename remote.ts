@@ -5,7 +5,7 @@
 // whose port is this plugin's proxy to it (`relay.ts`). It never holds a Pi's data.
 //
 // Pi's own commands act on what these sockets say, so they say only what is safe here:
-// - The pids are tailcat's: Pi kills them when a stop fails, and the remote's would name other programs of this Mac.
+// - The pids are the relay process's: Pi kills them when a stop fails, and the remote's would name other programs here.
 // - A stop ends the link for a while, never the remote Pi.
 // - A restart is told that a process that has ended took it over, so Pi gives up. It would start a new Pi in the folder.
 // - While the remote is away the "supervisor" still answers: the entry shows as starting, and nothing starts there.
@@ -22,15 +22,20 @@ import type { Pairing } from "./pairing.ts";
 import { closeProxy, openProxy } from "./relay.ts";
 import { AGENT_PORT, GATE_PORT, PAGE_PORT } from "./share.ts";
 import { Tailcat } from "./tailcat.ts";
+import type { TsNode } from "./ts-helper.ts";
 
 const ASK_MS = 4000;
 const CHECK_MS = 10_000;
-/** Checks failed in a row before tailcat is started anew: a tunnel stuck after a sleep. */
+/** Checks failed in a row before the tunnel is refreshed: a tunnel stuck after a sleep. */
 const STUCK = 4;
 /** How long a stop lasts. */
 const STOPPED_MS = 30_000;
 /** The longest socket path macOS binds. */
 const MAX_SOCKET_PATH = 103;
+
+export type RemoteTransport =
+	| { readonly kind: "tailcat"; readonly tailcat: string; readonly key: string }
+	| { readonly kind: "tailscale"; readonly node: TsNode; readonly forwardId: string };
 
 export type RemoteOptions = {
 	/** The entry's name in the app. */
@@ -40,13 +45,11 @@ export type RemoteOptions = {
 	readonly pairing: Pairing;
 	/** The port its page opens at here, while it is free. */
 	readonly port: number;
-	/** This computer's client key's file. */
-	readonly key: string;
+	readonly transport: RemoteTransport;
 	readonly clientKey: string;
 	readonly computerName: string;
 	readonly shareMachine: boolean;
 	readonly daemon: string | undefined;
-	readonly tailcat: string;
 	readonly log: (line: string) => void;
 	/** Told each change of how the link stands. */
 	readonly changed: (state: LinkState) => void;
@@ -60,8 +63,14 @@ export type LinkState =
 	| { readonly kind: "connected"; readonly port: number }
 	| { readonly kind: "unreachable" | "failed"; readonly problem: string };
 
+type TunnelHandle = {
+	pid(): number | undefined;
+	restart(): void;
+	close(): Promise<void>;
+};
+
 type Link = {
-	readonly tunnel: Tailcat;
+	readonly tunnel: TunnelHandle;
 	readonly gate: number;
 	readonly agent: number;
 	readonly port: number;
@@ -106,6 +115,11 @@ export class Remote {
 		else await this.#stopAgent();
 	}
 
+	/** Sends a token-authenticated request over this remote's gate (used by updates and relay switching). */
+	ask(ask: string, args?: unknown, ms = ASK_MS): Promise<unknown> {
+		return this.#ask(ask, args, ms);
+	}
+
 	/** Updates `vikash.always-on` on the remote Pi over its authenticated gate. */
 	async updatePlugin(): Promise<void> {
 		const listed = fields(await this.#ask("plugin-sources", undefined, 15_000));
@@ -131,7 +145,7 @@ export class Remote {
 	}
 
 	async #connect(): Promise<void> {
-		const { key, log, name, pairing, tailcat, changed } = this.#options;
+		const { log, name, pairing, transport, changed } = this.#options;
 		changed({ kind: "connecting" });
 		await ownFolder(this.#dir);
 		const port = await freePort(this.#options.port).catch(() => freePort(0));
@@ -144,15 +158,44 @@ export class Remote {
 			token: pairing.token,
 			remotePort: () => this.#remotePort,
 		});
-		const args = [
-			"forward",
-			`--key=${key}`,
-			pairing.address,
-			`${page}:${PAGE_PORT}`,
-			`${gate}:${GATE_PORT}`,
-			`${agent}:${AGENT_PORT}`,
-		];
-		const tunnel = new Tailcat(tailcat, args, log);
+		let tunnel: TunnelHandle;
+		try {
+			if (transport.kind === "tailcat") {
+				const args = [
+					"forward",
+					`--key=${transport.key}`,
+					pairing.address,
+					`${page}:${PAGE_PORT}`,
+					`${gate}:${GATE_PORT}`,
+					`${agent}:${AGENT_PORT}`,
+				];
+				const proc = new Tailcat(transport.tailcat, args, log);
+				tunnel = {
+					pid: () => proc.pid,
+					restart: () => proc.restart(),
+					close: () => proc.close(),
+				};
+			} else {
+				const mappings = [
+					{ local: page, remote: PAGE_PORT },
+					{ local: gate, remote: GATE_PORT },
+					{ local: agent, remote: AGENT_PORT },
+				];
+				await transport.node.forward(transport.forwardId, pairing.address, mappings);
+				tunnel = {
+					pid: () => transport.node.pid,
+					restart: () => {
+						void transport.node.forward(transport.forwardId, pairing.address, mappings).catch(() => {});
+					},
+					close: async () => {
+						transport.node.unforward(transport.forwardId);
+					},
+				};
+			}
+		} catch (error) {
+			closeProxy(proxy);
+			throw error;
+		}
 		const sockets: Server[] = [];
 		this.#link = { tunnel, gate, agent, port, proxy, sockets };
 		try {
@@ -165,7 +208,7 @@ export class Remote {
 			await this.#disconnect();
 			throw error;
 		}
-		log(`${name} opens at port ${port}`);
+		log(`${name} opens at port ${port} (${transport.kind})`);
 		this.#failures = 0;
 		this.#versionChecked = false;
 		if (this.#shareMachine) this.#startAgent();
@@ -294,11 +337,11 @@ export class Remote {
 	}
 
 	#pid(): number {
-		return this.#link?.tunnel.pid ?? this.#ended;
+		return this.#link?.tunnel.pid() ?? this.#ended;
 	}
 }
 
-/** The remote's status as this computer's: tailcat's pid for the Pi's, no workers, the local port. */
+/** The remote's status as this computer's: the local relay's pid for the Pi's, no workers, the local port. */
 export function localStatus(answer: unknown, pid: number, port: number): unknown {
 	const status = fields(answer);
 	if (status.kind !== "running" && status.kind !== "starting") throw new Error("no status");

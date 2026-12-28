@@ -1,5 +1,5 @@
 // The plugin on the server: the engine kept running for the server's life, the relay that admits the tunnel's page
-// requests, and the thing that shows and changes it all.
+// requests, the tailnet HTTPS host admission when Tailscale serving is active, and the thing that shows and changes it all.
 
 import {
 	type Caller,
@@ -12,7 +12,7 @@ import {
 	type PiRoamPrincipal,
 	PluginError,
 } from "@earendil-works/pi-roam/v1";
-import { Http, OwnerAccess, thingServer } from "@earendil-works/pi-roam/v1/server";
+import { Http, OwnerAccess, PublicAddresses, thingServer } from "@earendil-works/pi-roam/v1/server";
 import { AlwaysOnKind } from "./contract.ts";
 import { Engine, serveEngine } from "./engine.ts";
 import { serveAlwaysOnMachine } from "./machine.ts";
@@ -28,6 +28,16 @@ export default defineFacet((host) => {
 		self.contribute(Http, {
 			relays: [{ name: RELAY, verify: ({ headers }) => verified(headers, engine.hashes.value) }],
 		});
+		self.contribute(
+			Http,
+			self.derive([engine.httpsHost], ([httpsHost]) => ({ hosts: httpsHost === null ? [] : [httpsHost] })),
+		);
+		self.contribute(
+			PublicAddresses,
+			self.derive([engine.httpsHost], ([httpsHost]) =>
+				httpsHost === null ? null : { kind: "host" as const, origin: `https://${httpsHost}` },
+			),
+		);
 	});
 	thingServer(host, AlwaysOnKind, {
 		implement: ({ caller, self }) => {
@@ -47,9 +57,12 @@ export default defineFacet((host) => {
 				};
 			return {
 				computer: () => engine.computer,
+				tailscale: () => engine.tailscale,
+				shareRelay: () => engine.shareRelay,
 				remotes: () => engine.remotes,
 				clients: () => engine.clients,
 				setup: () => engine.setup,
+				relaySwitch: () => engine.relaySwitch,
 				pair: owned((args, ctx) => engine.pair(args, ctx)),
 				setOn: owned((args, ctx) => engine.setOn(args, ctx)),
 				setShareMachine: owned((args, ctx) => engine.setShareMachine(args, ctx)),
@@ -60,6 +73,11 @@ export default defineFacet((host) => {
 				trustHost: owned((args, ctx) => engine.trustHost(args, ctx)),
 				install: owned((args, ctx) => engine.install(args, ctx)),
 				cancelSetup: owned((args, ctx) => engine.cancelSetup(args, ctx)),
+				setShareRelay: owned((args, ctx) => engine.setShareRelay(args, ctx)),
+				startTailscale: owned((args, ctx) => engine.startTailscale(args, ctx)),
+				logoutTailscale: owned((args, ctx) => engine.logoutTailscale(args, ctx)),
+				switchRemoteRelay: owned((args, ctx) => engine.switchRemoteRelay(args, ctx)),
+				cancelSwitch: owned((args, ctx) => engine.cancelSwitch(args, ctx)),
 			};
 		},
 	});

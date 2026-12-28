@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.0]
+
+- New **Tailscale** relay option powered by a standalone Go `tsnet` helper (`tshelper/` → `always-on-ts`):
+  - Runs an embedded userspace Tailscale node on both the remote Pi and the desktop app (separate from any system Tailscale client) with interactive browser sign-in.
+  - Serves direct tailnet-only HTTPS (`https://<node>.<tailnet>.ts.net`) on port 443 with automatic Tailscale Let's Encrypt certificates and Pi Roam `Http` host admission, alongside the desktop app's page/gate/agent ports (80/81/82).
+  - Selectable **Tailcat | Tailscale** relay in **Add a remote Pi** (both Over SSH and With a command) and in **This Pi's sharing relay**.
+  - Live **Switch to Tailscale** / **Switch to Tailcat** on existing connected remotes over the authenticated gate: prepares and verifies the new relay (including interactive sign-in) before cutting over in-place and stopping the previous relay.
+
 ## [0.3.0]
 
 - Share the paired desktop computer back to the always-on Pi as a machine (`vikash.always-on.machine`, implementing `pi.environments.machine`) over the existing tailcat tunnel.

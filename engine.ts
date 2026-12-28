@@ -21,16 +21,28 @@ import {
 	type PiRoamPrincipal,
 	reportError,
 	str,
+	union,
 	untilAborted,
 } from "@earendil-works/pi-roam/v1";
 import { makeThing, OneThing, piEnvDaemons, ServerRuntime, Things } from "@earendil-works/pi-roam/v1/server";
 import { machineGone, reconnectMachine } from "@earendil-works/pi-roam/v1/server/environments";
 import { Secrets, withSecret } from "@earendil-works/pi-roam/v1/server/secrets";
 import type { AgentPresence } from "./agent-tunnel.ts";
-import { AlwaysOnKind, AlwaysOnMachine, AlwaysOnMachineId, ClientRow, Computer, RemoteRow, Setup } from "./contract.ts";
+import {
+	AlwaysOnKind,
+	AlwaysOnMachine,
+	AlwaysOnMachineId,
+	ClientRow,
+	Computer,
+	RelayKind,
+	RelaySwitch,
+	RemoteRow,
+	Setup,
+	TailscaleStatus,
+} from "./contract.ts";
 import { Links, NOTHING_SHOWN, type Shown } from "./links.ts";
 import { AgentBridge, type AgentBridgeValue, AlwaysOnChannels } from "./machine.ts";
-import { entryName, hashOf, type Pairing, pairingCode, pairingOf } from "./pairing.ts";
+import { entryName, hashOf, type Pairing, pairingCode, pairingOf, relayOf } from "./pairing.ts";
 import { alwaysOnPlugin } from "./plugin.ts";
 import { freePort } from "./remote.ts";
 
@@ -40,7 +52,7 @@ const StoredRemote = obj({
 	on: bool(),
 	/** The port its page opens at here: kept, since a browser's sign-in belongs to it. */
 	port: int(),
-	/** Its tailcat address's hash: the same computer paired again renews its row. */
+	/** Its address's hash: the same computer paired again renews its row. */
 	computer: str(),
 	secret: str(),
 });
@@ -66,16 +78,33 @@ const MachinePrefs = alwaysOnPlugin.document("machine-prefs", {
 	initial: () => ({ sharedRemotes: [], machines: [] }),
 });
 
+/** Separate v1 document for relay selection & per-remote relay metadata so existing `links` stores upgrade cleanly. */
+const RelayPrefs = alwaysOnPlugin.document("relay-prefs", {
+	schema: obj({
+		shareRelay: RelayKind,
+		tailscaleHostname: str(),
+		remoteRelays: arr(obj({ id: str(), relay: RelayKind, httpsUrl: union([str(), nul()]) })),
+	}),
+	version: 1,
+	persist: true,
+	checkpointWhen: () => true,
+	initial: () => ({ shareRelay: "tailcat" as const, tailscaleHostname: "", remoteRelays: [] }),
+});
+
 /** What the thing, the relay, the setup and the machine kind share. Server only; it checks no caller. */
 export const Engine = alwaysOnPlugin.local("engine", {
 	version: 1,
 	params: {},
 	members: {
 		computer: Computer,
+		tailscale: TailscaleStatus,
+		shareRelay: RelayKind,
+		httpsHost: union([str(), nul()]),
 		remotes: arr(RemoteRow),
 		clients: arr(ClientRow),
 		setup: Setup,
-		/** The hashes of the tokens let in. */
+		relaySwitch: RelaySwitch,
+		/** The hashes of the tokens let in (including any active relay-switch token). */
 		hashes: arr(str()),
 		online: arr(str()),
 		pair: method(obj({ code: str() }), str()),
@@ -86,8 +115,13 @@ export const Engine = alwaysOnPlugin.local("engine", {
 		revoke: method(obj({ key: str() }), nul()),
 		look: method(obj({ target: str() }), nul()),
 		trustHost: method(obj({}), nul()),
-		install: method(obj({ pi: opt(str()) }), nul()),
+		install: method(obj({ pi: opt(str()), relay: opt(RelayKind) }), nul()),
 		cancelSetup: method(obj({}), nul()),
+		setShareRelay: method(obj({ relay: RelayKind }), nul()),
+		startTailscale: method(obj({ hostname: opt(str()) }), nul()),
+		logoutTailscale: method(obj({}), nul()),
+		switchRemoteRelay: method(obj({ id: str(), relay: RelayKind }), nul()),
+		cancelSwitch: method(obj({}), nul()),
 	},
 });
 
@@ -95,6 +129,7 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 	host.serve(Engine, (_params, self) => {
 		const stored = self.document(Stored);
 		const prefs = self.document(MachinePrefs);
+		const relayPrefs = self.document(RelayPrefs);
 		const secrets = self.get(Secrets, {});
 		const one = self.get(OneThing, { kind: AlwaysOnKind.name });
 		const things = self.get(Things, {});
@@ -154,31 +189,113 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 			// The app names a Pi by its folder: another Pi's here is never taken.
 			const folders = await readdir(dirname(runtime.value.dataDir));
 			let name = "";
+			let id = before?.id ?? "";
 			await stored.change((draft) => {
 				const row = draft.remotes.find((each) => each.computer === computer);
 				if (row !== undefined) {
 					row.secret = secret;
 					row.on = true;
 					name = row.name;
+					id = row.id;
 					return;
 				}
 				const base = entryName(pairing.name);
 				const taken = new Set(["default", ...folders, ...draft.remotes.map((each) => each.name)]);
 				name = base;
 				for (let count = 2; taken.has(name); count++) name = `${base}-${count}`;
-				draft.remotes.push({ id: randomUUID(), name, on: true, port, computer, secret });
+				id = randomUUID();
+				draft.remotes.push({ id, name, on: true, port, computer, secret });
+			}, ctx);
+			const relay = relayOf(pairing);
+			const httpsUrl = relay === "tailscale" && pairing.dnsName ? `https://${pairing.dnsName}` : null;
+			await relayPrefs.change((draft) => {
+				draft.remoteRelays = draft.remoteRelays.filter((each) => each.id !== id);
+				draft.remoteRelays.push({ id, relay, httpsUrl });
 			}, ctx);
 			if (before !== undefined) await secrets.remove({ thing, token: before.secret as typeof secret }, ctx);
 			return name;
 		};
 
-		const letIn = async ({ key, name }: { key: string; name: string }, ctx: Context): Promise<string> => {
+		const replaceRemote = async (
+			id: string,
+			pairing: Pairing,
+			httpsUrl: string | null,
+			ctx: Context,
+		): Promise<void> => {
+			const thing = one.thing.value;
+			if (thing === "") throw new Error("the plugin is still starting; try again");
+			const before = stored.value.remotes.find((each) => each.id === id);
+			if (before === undefined) throw new Error("remote not found");
+			const computer = hashOf(pairing.address);
+			const value = new TextEncoder().encode(pairingCode(pairing));
+			const secret = await secrets.put({ thing, value }, ctx);
+			await stored.change((draft) => {
+				const row = draft.remotes.find((each) => each.id === id);
+				if (row === undefined) return;
+				row.computer = computer;
+				row.secret = secret;
+				row.on = true;
+			}, ctx);
+			const relay = relayOf(pairing);
+			const resolvedHttps =
+				relay === "tailscale" ? (httpsUrl ?? (pairing.dnsName ? `https://${pairing.dnsName}` : null)) : null;
+			await relayPrefs.change((draft) => {
+				draft.remoteRelays = draft.remoteRelays.filter((each) => each.id !== id);
+				draft.remoteRelays.push({ id, relay, httpsUrl: resolvedHttps });
+			}, ctx);
+			await secrets.remove({ thing, token: before.secret as typeof secret }, ctx);
+		};
+
+		const letIn = async (
+			{ key, name, hash }: { readonly key: string; readonly name: string; readonly hash?: string },
+			ctx: Context,
+		): Promise<string> => {
 			const token = randomBytes(32).toString("base64url");
+			const effectiveHash = hash ?? hashOf(token);
 			await stored.change((draft) => {
 				draft.clients = draft.clients.filter((each) => each.key !== key);
-				draft.clients.push({ key, name: name.slice(0, 60), hash: hashOf(token), addedAt: epochNow() });
+				draft.clients.push({ key, name: name.slice(0, 60), hash: effectiveHash, addedAt: epochNow() });
 			}, ctx);
 			return token;
+		};
+
+		const setShareRelay = async (relay: RelayKind, ctx: Context): Promise<void> => {
+			if (relayPrefs.value.shareRelay === relay) return;
+			await relayPrefs.change((draft) => {
+				draft.shareRelay = relay;
+			}, ctx);
+		};
+
+		const commitServerSwitch = async (
+			args: {
+				readonly relay: RelayKind;
+				readonly key: string;
+				readonly name: string;
+				readonly hash: string;
+				readonly oldKey?: string;
+			},
+			ctx: Context,
+		): Promise<void> => {
+			await relayPrefs.change((draft) => {
+				draft.shareRelay = args.relay;
+			}, ctx);
+			await stored.change((draft) => {
+				draft.clients = draft.clients.filter(
+					(each) => each.key !== args.key && (args.oldKey === undefined || each.key !== args.oldKey),
+				);
+				draft.clients.push({ key: args.key, name: args.name.slice(0, 60), hash: args.hash, addedAt: epochNow() });
+			}, ctx);
+			if (args.oldKey !== undefined) {
+				links.value.hub?.disconnectClient(args.oldKey);
+				const mapped = prefs.value.machines.find((each) => each.key === args.oldKey);
+				if (mapped !== undefined) {
+					await prefs.change((draft) => {
+						draft.machines = draft.machines.filter((each) => each.key !== args.oldKey);
+					}, ctx);
+					const liveCtx = await live.promise;
+					await things.remove({ thing: mapped.thing }, liveCtx).catch(() => {});
+				}
+			}
 		};
 
 		const links = self.open(
@@ -197,7 +314,10 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 							BACKGROUND_CONTEXT,
 						),
 					letIn: (client) => letIn(client, BACKGROUND_CONTEXT),
+					commitServerSwitch: (args) => commitServerSwitch(args, BACKGROUND_CONTEXT),
+					setShareRelay: (relay) => setShareRelay(relay, BACKGROUND_CONTEXT),
 					add: (pairing) => add(pairing, BACKGROUND_CONTEXT),
+					replaceRemote: (id, pairing, httpsUrl) => replaceRemote(id, pairing, httpsUrl, BACKGROUND_CONTEXT),
 				});
 				await opened.open();
 				const hub = opened.hub;
@@ -221,23 +341,30 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 			await untilAborted(ctx);
 		});
 		self.on(
-			self.derive([stored, prefs, one.thing], ([linksData, machinePrefs, thing]) => ({
+			self.derive([stored, prefs, relayPrefs, one.thing], ([linksData, machinePrefs, rPrefs, thing]) => ({
 				links: linksData,
 				sharedRemotes: machinePrefs.sharedRemotes,
+				shareRelay: rPrefs.shareRelay,
+				tailscaleHostname: rPrefs.tailscaleHostname,
+				remoteRelays: rPrefs.remoteRelays,
 				thing,
 			})),
 			({ value }) => {
 				// Without its thing there is no secret to read yet.
 				if (value.thing === "") return;
 				const shared = new Set(value.sharedRemotes);
+				const relayById = new Map(value.remoteRelays.map((each) => [each.id, each.relay]));
 				const remotes = value.links.remotes.filter(({ on }) => on);
 				void links.value.apply({
+					shareRelay: value.shareRelay,
+					tailscaleHostname: value.tailscaleHostname,
 					remotes: remotes.map(({ id, name, port, secret }) => ({
 						id,
 						name,
 						port,
 						secret,
 						shareMachine: shared.has(id),
+						relay: relayById.get(id) ?? "tailcat",
 					})),
 					clients: value.links.clients.map(({ key, hash }) => ({ key, hash })),
 				});
@@ -246,17 +373,25 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 
 		return {
 			computer: self.derive([shown], ([{ computer }]) => computer),
+			tailscale: self.derive([shown], ([{ tailscale }]) => tailscale),
+			shareRelay: self.derive([relayPrefs], ([{ shareRelay }]) => shareRelay),
+			httpsHost: self.derive([shown], ([{ httpsHost }]) => httpsHost),
 			setup: self.derive([shown], ([{ setup }]) => setup),
+			relaySwitch: self.derive([shown], ([{ relaySwitch }]) => relaySwitch),
 			remotes: self.derive(
-				[stored, prefs, shown],
-				([{ remotes }, { sharedRemotes }, { links: states, machineLinks, versions }]) => {
+				[stored, prefs, relayPrefs, shown],
+				([{ remotes }, { sharedRemotes }, { remoteRelays }, { links: states, machineLinks, versions }]) => {
 					const shared = new Set(sharedRemotes);
+					const relayMeta = new Map(remoteRelays.map((each) => [each.id, each]));
 					return remotes.map(({ id, name, on }) => {
 						const shareMachine = shared.has(id);
+						const meta = relayMeta.get(id);
 						return {
 							id,
 							name,
 							on,
+							relay: meta?.relay ?? "tailcat",
+							httpsUrl: meta?.httpsUrl ?? null,
 							link: on ? (states[id] ?? { kind: "connecting" as const }) : { kind: "off" as const },
 							shareMachine,
 							machineLink: on && shareMachine ? (machineLinks[id] ?? "connecting") : "off",
@@ -269,7 +404,10 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 				const set = new Set(online);
 				return clients.map(({ key, name, addedAt }) => ({ key, name, addedAt, online: set.has(key) }));
 			}),
-			hashes: self.derive([stored], ([{ clients }]) => clients.map(({ hash }) => hash)),
+			hashes: self.derive([stored, shown], ([{ clients }, { extraHashes }]) => [
+				...clients.map(({ hash }) => hash),
+				...extraHashes,
+			]),
 			online: self.derive([shown], ([{ online }]) => [...online]),
 			pair: ({ code }, ctx) => add(pairingOf(code), ctx),
 			setOn: async ({ id, on }, ctx) => {
@@ -299,6 +437,9 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 				await prefs.change((draft) => {
 					draft.sharedRemotes = draft.sharedRemotes.filter((each) => each !== id);
 				}, ctx);
+				await relayPrefs.change((draft) => {
+					draft.remoteRelays = draft.remoteRelays.filter((each) => each.id !== id);
+				}, ctx);
 				const thing = one.thing.value;
 				if (row !== undefined && thing !== "") await secrets.remove({ thing, token: row.secret as never }, ctx);
 				return null;
@@ -325,12 +466,45 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 				await links.value.trustHost();
 				return null;
 			},
-			install: async ({ pi }) => {
-				links.value.install(pi);
+			install: async ({ pi, relay }) => {
+				links.value.install(pi, relay ?? "tailcat");
 				return null;
 			},
 			cancelSetup: async () => {
 				links.value.cancelSetup();
+				return null;
+			},
+			setShareRelay: async ({ relay }, ctx) => {
+				await setShareRelay(relay, ctx);
+				return null;
+			},
+			startTailscale: async ({ hostname }, ctx) => {
+				if (hostname !== undefined && hostname.trim() !== "") {
+					const clean = hostname
+						.trim()
+						.toLowerCase()
+						.replace(/[^a-z0-9-]+/g, "-")
+						.replace(/^-+|-+$/g, "")
+						.slice(0, 63);
+					if (clean !== "") {
+						await relayPrefs.change((draft) => {
+							draft.tailscaleHostname = clean;
+						}, ctx);
+					}
+				}
+				await links.value.startTailscale(hostname);
+				return null;
+			},
+			logoutTailscale: async () => {
+				await links.value.logoutTailscale();
+				return null;
+			},
+			switchRemoteRelay: async ({ id, relay }) => {
+				links.value.switchRemoteRelay(id, relay);
+				return null;
+			},
+			cancelSwitch: async () => {
+				links.value.cancelSwitch();
 				return null;
 			},
 		};
