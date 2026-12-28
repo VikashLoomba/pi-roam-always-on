@@ -85,14 +85,23 @@ const RelayPrefs = alwaysOnPlugin.document("relay-prefs", {
 	schema: obj({
 		shareRelay: RelayKind,
 		tailscaleHostname: str(),
-		remoteRelays: arr(
-			obj({ id: str(), relay: RelayKind, tsMode: opt(TailscaleClientMode), httpsUrl: union([str(), nul()]) }),
-		),
+		remoteRelays: arr(obj({ id: str(), relay: RelayKind, httpsUrl: union([str(), nul()]) })),
 	}),
 	version: 1,
 	persist: true,
 	checkpointWhen: () => true,
 	initial: () => ({ shareRelay: "tailcat" as const, tailscaleHostname: "", remoteRelays: [] }),
+});
+
+/** Separate v1 document for per-remote Tailscale client mode (`system` vs `embedded`) so v0.4.0 `relay-prefs` keeps its schema. */
+const TsClientModes = alwaysOnPlugin.document("ts-client-modes", {
+	schema: obj({
+		modes: arr(obj({ id: str(), mode: TailscaleClientMode })),
+	}),
+	version: 1,
+	persist: true,
+	checkpointWhen: () => true,
+	initial: () => ({ modes: [] }),
 });
 
 /** What the thing, the relay, the setup and the machine kind share. Server only; it checks no caller. */
@@ -135,6 +144,7 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 		const stored = self.document(Stored);
 		const prefs = self.document(MachinePrefs);
 		const relayPrefs = self.document(RelayPrefs);
+		const tsClientModes = self.document(TsClientModes);
 		const secrets = self.get(Secrets, {});
 		const one = self.get(OneThing, { kind: AlwaysOnKind.name });
 		const things = self.get(Things, {});
@@ -219,7 +229,11 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 			const httpsUrl = relay === "tailscale" && pairing.dnsName ? `https://${pairing.dnsName}` : null;
 			await relayPrefs.change((draft) => {
 				draft.remoteRelays = draft.remoteRelays.filter((each) => each.id !== id);
-				draft.remoteRelays.push({ id, relay, ...(tsMode === undefined ? {} : { tsMode }), httpsUrl });
+				draft.remoteRelays.push({ id, relay, httpsUrl });
+			}, ctx);
+			await tsClientModes.change((draft) => {
+				draft.modes = draft.modes.filter((each) => each.id !== id);
+				if (tsMode !== undefined) draft.modes.push({ id, mode: tsMode });
 			}, ctx);
 			if (before !== undefined) await secrets.remove({ thing, token: before.secret as typeof secret }, ctx);
 			return name;
@@ -252,12 +266,11 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 			const resolvedTsMode = relay === "tailscale" ? (tsMode ?? "embedded") : undefined;
 			await relayPrefs.change((draft) => {
 				draft.remoteRelays = draft.remoteRelays.filter((each) => each.id !== id);
-				draft.remoteRelays.push({
-					id,
-					relay,
-					...(resolvedTsMode === undefined ? {} : { tsMode: resolvedTsMode }),
-					httpsUrl: resolvedHttps,
-				});
+				draft.remoteRelays.push({ id, relay, httpsUrl: resolvedHttps });
+			}, ctx);
+			await tsClientModes.change((draft) => {
+				draft.modes = draft.modes.filter((each) => each.id !== id);
+				if (resolvedTsMode !== undefined) draft.modes.push({ id, mode: resolvedTsMode });
 			}, ctx);
 			await secrets.remove({ thing, token: before.secret as typeof secret }, ctx);
 		};
@@ -358,19 +371,24 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 			await untilAborted(ctx);
 		});
 		self.on(
-			self.derive([stored, prefs, relayPrefs, one.thing], ([linksData, machinePrefs, rPrefs, thing]) => ({
-				links: linksData,
-				sharedRemotes: machinePrefs.sharedRemotes,
-				shareRelay: rPrefs.shareRelay,
-				tailscaleHostname: rPrefs.tailscaleHostname,
-				remoteRelays: rPrefs.remoteRelays,
-				thing,
-			})),
+			self.derive(
+				[stored, prefs, relayPrefs, tsClientModes, one.thing],
+				([linksData, machinePrefs, rPrefs, modesDoc, thing]) => ({
+					links: linksData,
+					sharedRemotes: machinePrefs.sharedRemotes,
+					shareRelay: rPrefs.shareRelay,
+					tailscaleHostname: rPrefs.tailscaleHostname,
+					remoteRelays: rPrefs.remoteRelays,
+					tsModes: modesDoc.modes,
+					thing,
+				}),
+			),
 			({ value }) => {
 				// Without its thing there is no secret to read yet.
 				if (value.thing === "") return;
 				const shared = new Set(value.sharedRemotes);
 				const relayMeta = new Map(value.remoteRelays.map((each) => [each.id, each]));
+				const modeById = new Map(value.tsModes.map((each) => [each.id, each.mode]));
 				const remotes = value.links.remotes.filter(({ on }) => on);
 				void links.value.apply({
 					shareRelay: value.shareRelay,
@@ -385,7 +403,7 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 							secret,
 							shareMachine: shared.has(id),
 							relay,
-							tsMode: relay === "tailscale" ? (meta?.tsMode ?? "embedded") : undefined,
+							tsMode: relay === "tailscale" ? (modeById.get(id) ?? "embedded") : undefined,
 						};
 					}),
 					clients: value.links.clients.map(({ key, hash }) => ({ key, hash })),
@@ -402,10 +420,17 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 			setup: self.derive([shown], ([{ setup }]) => setup),
 			relaySwitch: self.derive([shown], ([{ relaySwitch }]) => relaySwitch),
 			remotes: self.derive(
-				[stored, prefs, relayPrefs, shown],
-				([{ remotes }, { sharedRemotes }, { remoteRelays }, { links: states, machineLinks, versions }]) => {
+				[stored, prefs, relayPrefs, tsClientModes, shown],
+				([
+					{ remotes },
+					{ sharedRemotes },
+					{ remoteRelays },
+					{ modes },
+					{ links: states, machineLinks, versions },
+				]) => {
 					const shared = new Set(sharedRemotes);
 					const relayMeta = new Map(remoteRelays.map((each) => [each.id, each]));
+					const modeById = new Map(modes.map((each) => [each.id, each.mode]));
 					return remotes.map(({ id, name, on }) => {
 						const shareMachine = shared.has(id);
 						const meta = relayMeta.get(id);
@@ -415,7 +440,7 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 							name,
 							on,
 							relay,
-							...(relay === "tailscale" ? { tsMode: meta?.tsMode ?? ("embedded" as const) } : {}),
+							...(relay === "tailscale" ? { tsMode: modeById.get(id) ?? ("embedded" as const) } : {}),
 							httpsUrl: meta?.httpsUrl ?? null,
 							link: on ? (states[id] ?? { kind: "connecting" as const }) : { kind: "off" as const },
 							shareMachine,
@@ -464,6 +489,9 @@ export function serveEngine(host: FacetHost<PiRoamPrincipal>): void {
 				}, ctx);
 				await relayPrefs.change((draft) => {
 					draft.remoteRelays = draft.remoteRelays.filter((each) => each.id !== id);
+				}, ctx);
+				await tsClientModes.change((draft) => {
+					draft.modes = draft.modes.filter((each) => each.id !== id);
 				}, ctx);
 				const thing = one.thing.value;
 				if (row !== undefined && thing !== "") await secrets.remove({ thing, token: row.secret as never }, ctx);
