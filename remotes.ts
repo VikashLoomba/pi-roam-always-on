@@ -13,6 +13,7 @@ import {
 	nul,
 	obj,
 	type PiRoamPrincipal,
+	reportError,
 	type Static,
 	str,
 	union,
@@ -23,9 +24,11 @@ import { OneThing, piEnvDaemons, ServerRuntime } from "@earendil-works/pi-roam/v
 import { AlwaysOnKind, LinkNow, MachineLinkState, RelayKind, TailscaleClientMode } from "./contract.ts";
 import { type KeptRemote, LinksStore } from "./links-store.ts";
 import { LocalTailscale } from "./local-tailscale.ts";
+import { messages } from "./messages.ts";
 import { log, ownName } from "./own-name.ts";
 import { pairingOf, relayOf } from "./pairing.ts";
 import { alwaysOnPlugin } from "./plugin.ts";
+import { alwaysOnError, problemOf } from "./problems.ts";
 import { Queue } from "./queue.ts";
 import { Remote, type RemoteTransport } from "./remote.ts";
 import { TailcatClient } from "./tailcat-client.ts";
@@ -41,7 +44,7 @@ const RunningRemote = obj({
 
 /** The remote Pis this one shows. */
 export const Remotes = alwaysOnPlugin.local("remotes-links", {
-	version: 1,
+	version: 2,
 	params: {},
 	members: {
 		/** How each remote's link stands, by id. */
@@ -66,7 +69,8 @@ export const Remotes = alwaysOnPlugin.local("remotes-links", {
 /** A running link, what it was made of, and what `running` says of it. */
 type Running = { readonly made: string; readonly remote: Remote; readonly says: Static<typeof RunningRemote> };
 
-const NOT_SIGNED_IN = "Sign in this computer's embedded Tailscale node to connect.";
+/** What a link that can't start, for no reason of the plugin's own, says. */
+const LINK_FAILED = messages.message("linkFailed");
 
 /** Serves `Remotes` on `host`. */
 export function serveRemotes(host: FacetHost<PiRoamPrincipal>): void {
@@ -125,14 +129,15 @@ export function serveRemotes(host: FacetHost<PiRoamPrincipal>): void {
 			}
 			if (tsMode === "system") {
 				const here = local.node.value ?? (await local.refresh({}, context));
-				if (here === null) throw new Error("Local Tailscale isn't running on this computer.");
+				if (here === null) throw alwaysOnError(messages.message("localTailscaleOff"), "");
 				return { transport: { kind: "tailscale-direct" }, key: here.nodeKey };
 			}
 			await node.use({ by: "remotes", on: true }, context);
 			const state = node.node.value;
-			if (state?.state === "NeedsLogin" || state?.state === "NeedsMachineAuth") throw new Error(NOT_SIGNED_IN);
+			if (state?.state === "NeedsLogin" || state?.state === "NeedsMachineAuth")
+				throw alwaysOnError(messages.message("signInNode"), "");
 			if (state?.state !== "Running" || state.nodeKey === null)
-				throw new Error("Waiting for this computer's embedded Tailscale node…");
+				throw alwaysOnError(messages.message("nodeStarting"), "");
 			const forwards = {
 				pid: () => node.pid.value ?? undefined,
 				forward: async (ports: readonly { readonly local: number; readonly remote: number }[]) => {
@@ -169,8 +174,10 @@ export function serveRemotes(host: FacetHost<PiRoamPrincipal>): void {
 				});
 				running.set(id, { made: madeOf(kept), remote, says: { name, relay, tsMode, key } });
 			} catch (error) {
-				setLink(id, { kind: "failed", problem: (error as Error).message });
-				log(name, `failed: ${(error as Error).message}`);
+				// A start the object's end cut short is no failure.
+				if (over()) return;
+				setLink(id, { kind: "failed", problem: problemOf(error, LINK_FAILED) });
+				reportError(`always-on: the link to ${name} did not start`, error, context);
 			}
 		};
 
@@ -224,7 +231,7 @@ export function serveRemotes(host: FacetHost<PiRoamPrincipal>): void {
 
 		const found = (id: string): Remote => {
 			const { remote } = running.get(id) ?? {};
-			if (remote === undefined) throw new Error("remote is not connected");
+			if (remote === undefined) throw alwaysOnError(messages.message("remoteNotConnected"), "");
 			return remote;
 		};
 		return {
@@ -236,7 +243,11 @@ export function serveRemotes(host: FacetHost<PiRoamPrincipal>): void {
 			running: async ({ id }) => running.get(id)?.says ?? null,
 			ask: async ({ id, ask, args, ms }) => (await found(id).ask(ask, args ?? undefined, ms)) ?? null,
 			update: async ({ id }) => {
-				await found(id).updatePlugin();
+				const remote = found(id);
+				await remote.updatePlugin().catch((error: unknown) => {
+					const text = error instanceof Error ? error.message : String(error);
+					throw alwaysOnError(messages.message("updateFailed", text), text);
+				});
 				return null;
 			},
 			leaveNode: async () => {
@@ -244,7 +255,7 @@ export function serveRemotes(host: FacetHost<PiRoamPrincipal>): void {
 					for (const [id, { says }] of [...running]) {
 						if (says.relay !== "tailscale" || says.tsMode === "system") continue;
 						await end(id);
-						setLink(id, { kind: "failed", problem: NOT_SIGNED_IN });
+						setLink(id, { kind: "failed", problem: { message: messages.message("signInNode"), details: "" } });
 						setMachineLink(id, "off");
 						setVersion(id, undefined);
 					}

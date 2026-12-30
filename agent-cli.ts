@@ -6,14 +6,12 @@
 // Each command runs as one process with a time limit; its last line of output is JSON, wire input checked here. A failed
 // command's error carries the end of what it wrote to stderr (pi-env's own words, no secret: the code goes on stdin).
 
-import { execFile, spawn } from "node:child_process";
-import { readFile, rm } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
-import { promisify } from "node:util";
 import { checkValue, int, nul, obj, opt, type Schema, type Static, str, union } from "@earendil-works/pi-roam/v1";
-import { fields } from "./lines.ts";
 import { open } from "./relay-protocol.ts";
+import { stopStale } from "./stale.ts";
 
 /** `pi-env status`'s answer (the fields read here): the relay state the running agent `pid` reported last. */
 const StatusAnswer = open(obj({ relay: union([open(obj({ relay: str(), pid: opt(int()) })), nul()]) }));
@@ -45,11 +43,15 @@ const STOP_MS = 5_000;
 
 /** The agent commands of the daemon at `daemon`, for the agent whose state is in folder `state`. */
 export function agentCli(daemon: string, state: string): AgentCli {
+	/** The running agent's pid, for the next server to stop it should this one crash. */
+	const pidFile = join(state, "agent.pid");
 	return {
 		status: async (signal) =>
 			answerOf(StatusAnswer, await run(daemon, ["status", "--state", state], undefined, READ_MS, signal)),
 		enroll: async ({ code, gateway, name }, signal) => {
-			await endLeftOver(state);
+			await stopStale(pidFile, "pi-env");
+			// Its own report: pi-env enrolls nothing while the pid in it runs, though another program has it by now.
+			await rm(join(state, "status.json"), { force: true });
 			const args = ["enroll", "--code-stdin", "--gateway", gateway, "--name", name, "--state", state];
 			await run(daemon, args, code, CHANGE_MS, signal);
 		},
@@ -69,7 +71,9 @@ export function agentCli(daemon: string, state: string): AgentCli {
 					signal.removeEventListener("abort", stop);
 				};
 				child.once("spawn", () => {
-					if (child.pid !== undefined) started(child.pid);
+					if (child.pid === undefined) return;
+					void writeFile(pidFile, `${child.pid}\n`, { mode: 0o600 }).catch(() => {});
+					started(child.pid);
 				});
 				child.once("error", (error) => {
 					over();
@@ -77,41 +81,10 @@ export function agentCli(daemon: string, state: string): AgentCli {
 				});
 				child.once("exit", () => {
 					over();
-					resolve();
+					void rm(pidFile, { force: true }).then(resolve, resolve);
 				});
 			}),
 	};
-}
-
-const execute = promisify(execFile);
-
-/**
- * Ends an agent of folder `state` that outlived its Pi (killed, it couldn't end it): pi-env enrolls none anew beside
- * it. It is told by its command line, as the pid it reported may be another program's by now.
- */
-async function endLeftOver(state: string): Promise<void> {
-	const reported = join(state, "status.json");
-	const { pid } = fields(
-		await readFile(reported, "utf8")
-			.then(JSON.parse)
-			.catch(() => undefined),
-	);
-	if (typeof pid === "number") {
-		const running = async () => {
-			const said = await execute("ps", ["-ww", "-o", "command=", "-p", String(pid)]).catch(() => undefined);
-			return said?.stdout.includes(` agent --state ${state}`) === true;
-		};
-		const until = Date.now() + STOP_MS;
-		if (await running()) {
-			try {
-				process.kill(pid, "SIGTERM");
-			} catch {
-				// It ended just now.
-			}
-		}
-		while ((await running()) && Date.now() < until) await sleep(100);
-	}
-	await rm(reported, { force: true });
 }
 
 /** Of a stream's output, at most the last this many characters are kept: its last line and the words before it. */

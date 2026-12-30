@@ -8,7 +8,7 @@ import {
 	callerKeyOf,
 	type FacetHost,
 	forbidden,
-	invalid,
+	isChordError,
 	type PiRoamPrincipal,
 	PluginError,
 } from "@earendil-works/pi-roam/v1";
@@ -17,6 +17,7 @@ import { AlwaysOnKind, type RemoteRow, type SystemTailscale } from "./contract.t
 import { LinksStore } from "./links-store.ts";
 import { LocalTailscale } from "./local-tailscale.ts";
 import { messages } from "./messages.ts";
+import { alwaysOnError } from "./problems.ts";
 import { RelaySwitcher } from "./relay-switch.ts";
 import { Remotes } from "./remotes.ts";
 import { RemoteSetup } from "./setup.ts";
@@ -46,9 +47,10 @@ export function serveAlwaysOnKind(host: FacetHost<PiRoamPrincipal>): void {
 					try {
 						return await act(args, ctx);
 					} catch (error) {
-						if (error instanceof PluginError) throw error;
+						// A refusal in words already: the plugin's own, or Pi's.
+						if (error instanceof PluginError || isChordError(error)) throw error;
 						const text = error instanceof Error ? error.message : String(error);
-						throw invalid("args", `always-on: ${text}`, { message: messages.message("failed", text) });
+						throw alwaysOnError(messages.message("failed", text), text);
 					}
 				};
 			return {

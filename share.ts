@@ -2,7 +2,7 @@
 
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { AGENT_PORT, GATE_PORT, PAGE_PORT } from "./gate.ts";
+import { GATE_PORT, PAGE_PORT } from "./gate.ts";
 import { genkey, Tailcat } from "./tailcat.ts";
 
 export type ShareOptions = {
@@ -14,8 +14,6 @@ export type ShareOptions = {
 	readonly clients: readonly { readonly key: string }[];
 	/** The gate's socket (`GateServer`). */
 	readonly gateSocket: string;
-	/** The computers' gateway's socket (`Gateway`), exposed on `AGENT_PORT`. */
-	readonly agentSocket?: string;
 	readonly tailcat: string;
 	readonly log: (line: string) => void;
 };
@@ -27,17 +25,13 @@ export class Share {
 		this.#tunnel = tunnel;
 	}
 
-	static async open({ dataDir, port, clients, gateSocket, agentSocket, tailcat, log }: ShareOptions): Promise<Share> {
+	static async open({ dataDir, port, clients, gateSocket, tailcat, log }: ShareOptions): Promise<Share> {
 		// tailcat reads an empty list as "everyone".
 		if (clients.length === 0) throw new Error("no client to share with");
 		const dir = join(dataDir, "always-on");
 		await addressIn(dir, tailcat);
 		const args = ["serve", `--key=${join(dir, KEY)}`, `--allow=${clients.map(({ key }) => key).join(",")}`, "--log"];
-		const ports = [
-			`${PAGE_PORT}:${port}`,
-			`${GATE_PORT}:${gateSocket}`,
-			...(agentSocket === undefined ? [] : [`${AGENT_PORT}:${agentSocket}`]),
-		];
+		const ports = [`${PAGE_PORT}:${port}`, `${GATE_PORT}:${gateSocket}`];
 		return new Share(new Tailcat(tailcat, [...args, ...ports], log));
 	}
 

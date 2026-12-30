@@ -2,19 +2,18 @@
 // (`gateway.ts`), as `pi-env install` makes a computer a machine at Radius. The agent keeps its connection itself (its
 // heartbeat, its tries) and its port forwards in its folder; it runs with the login shell's environment.
 //
-// pi-env takes a gateway without TLS on this computer's `localhost` only. The tunnel to the remote may end elsewhere
-// (the system's Tailscale), so a port here leads there. That port is another one at each start, so the agent is enrolled
-// anew at each, with the pairing's token as its code.
+// pi-env takes a gateway without TLS on this computer's `localhost` only: here it is the remote's page (`page-proxy.ts`).
+// That may open at another port each time, so the agent is enrolled anew at each start, with the pairing's token as its
+// code.
 
-import { connect, createServer, type NetConnectOpts, type Socket } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
+import { BACKGROUND_CONTEXT, reportError } from "@earendil-works/pi-roam/v1";
 import { type AgentCli, agentCli } from "./agent-cli.ts";
 import type { MachineLinkState } from "./contract.ts";
-import { joined } from "./lines.ts";
 
 export type MachineAgentOptions = {
-	/** The remote's gateway, at the tunnel's end. */
-	readonly gateway: NetConnectOpts;
+	/** Where the remote's page opens here. */
+	readonly gateway: string;
 	readonly token: string;
 	/** This computer's name. */
 	readonly name: string;
@@ -22,7 +21,6 @@ export type MachineAgentOptions = {
 	readonly daemon: string | undefined;
 	/** The agent's folder, for this remote alone. */
 	readonly state: string;
-	readonly log: (line: string) => void;
 	readonly changed: (state: MachineLinkState) => void;
 };
 
@@ -68,7 +66,8 @@ export class MachineAgent {
 
 	#failed(error: Error): void {
 		if (this.#end.signal.aborted) return;
-		if (error.message !== this.#problem) this.#options.log(`this computer as a machine: ${error.message}`);
+		if (error.message !== this.#problem)
+			reportError("always-on: this computer isn't a machine of its remote", error, BACKGROUND_CONTEXT);
 		this.#problem = error.message;
 		this.#changed("failed");
 	}
@@ -77,29 +76,24 @@ export class MachineAgent {
 		const { daemon, state, gateway, token, name } = this.#options;
 		if (daemon === undefined) throw new Error("no pi-env for this computer");
 		const cli = agentCli(daemon, state);
-		const way = await wayTo(gateway);
-		try {
-			let wait = RETRY_MIN_MS;
-			while (!signal.aborted) {
-				this.#changed("connecting");
-				try {
-					await cli.enroll({ code: token, gateway: `http://127.0.0.1:${way.port}`, name }, signal);
-					const over = new AbortController();
-					const connected = () => {
-						wait = RETRY_MIN_MS;
-						this.#problem = "";
-					};
-					await cli
-						.run((pid) => void this.#follow(cli, pid, connected, over.signal), signal)
-						.finally(() => over.abort());
-				} catch (error) {
-					this.#failed(error as Error);
-				}
-				await sleep(wait, undefined, { signal }).catch(() => {});
-				wait = Math.min(wait * 2, RETRY_MAX_MS);
+		let wait = RETRY_MIN_MS;
+		while (!signal.aborted) {
+			this.#changed("connecting");
+			try {
+				await cli.enroll({ code: token, gateway, name }, signal);
+				const over = new AbortController();
+				const connected = () => {
+					wait = RETRY_MIN_MS;
+					this.#problem = "";
+				};
+				await cli
+					.run((pid) => void this.#follow(cli, pid, connected, over.signal), signal)
+					.finally(() => over.abort());
+			} catch (error) {
+				this.#failed(error as Error);
 			}
-		} finally {
-			way.close();
+			await sleep(wait, undefined, { signal }).catch(() => {});
+			wait = Math.min(wait * 2, RETRY_MAX_MS);
 		}
 	}
 
@@ -119,26 +113,4 @@ export class MachineAgent {
 			await sleep(state === "connected" ? LOOK_MS : SETTLE_MS, undefined, { signal }).catch(() => {});
 		}
 	}
-}
-
-/** A port of this computer's `localhost` whose connections go to `target`. */
-async function wayTo(target: NetConnectOpts): Promise<{ readonly port: number; close(): void }> {
-	const sockets = new Set<Socket>();
-	const server = createServer((client) => {
-		sockets.add(client);
-		client.once("close", () => sockets.delete(client));
-		joined(client, connect(target));
-	});
-	await new Promise<void>((resolve, reject) => {
-		server.once("error", reject);
-		server.listen(0, "127.0.0.1", resolve);
-	});
-	const address = server.address();
-	return {
-		port: typeof address === "object" && address !== null ? address.port : 0,
-		close: () => {
-			server.close();
-			for (const socket of sockets) socket.destroy();
-		},
-	};
 }

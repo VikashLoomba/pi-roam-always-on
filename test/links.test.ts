@@ -13,7 +13,7 @@ import { PLUGIN_VERSION } from "../plugin.ts";
 import { localLink, localStatus } from "../remote.ts";
 import { verified } from "../remote-mark.ts";
 import { Share } from "../share.ts";
-import { parseRemoteInspection, shownLine, targetOf } from "../ssh.ts";
+import { parseRemoteInspection, shownLine, sshProblemOf, targetOf } from "../ssh.ts";
 
 test("the remote's pids never reach this computer", () => {
 	const status = localStatus({ kind: "running", pid: 8, workers: [41, 42], port: 8799, host: "0.0.0.0" }, 999, 8899);
@@ -99,10 +99,25 @@ test("a computer's name becomes a Pi's", () => {
 });
 
 test("an ssh target is never an option or a shell's text", () => {
-	assert.deepEqual(targetOf(" me@box.example.com:2222 "), { host: "me@box.example.com", port: 2222 });
-	assert.deepEqual(targetOf("box"), { host: "box", port: undefined });
+	assert.deepEqual(targetOf(" me@box.example.com:2222 "), { user: "me", host: "box.example.com", port: 2222 });
+	assert.deepEqual(targetOf("box"), { user: undefined, host: "box", port: undefined });
 	for (const bad of ["-oProxyCommand=x", "a b", "me@-x", "box;id", "box:99999", ""])
-		assert.throws(() => targetOf(bad), /user@host/, bad);
+		assert.throws(() => targetOf(bad), /badTarget/, bad);
+});
+
+test("what ssh reports is said in plain words, its own as the details", () => {
+	const said = (text: string) => sshProblemOf(new Error(text));
+	const denied = "me@box: Permission denied (publickey,password).";
+	assert.deepEqual(said(denied).message.params, ["publickey, password"]);
+	assert.equal(said(denied).details, denied);
+	for (const [text, key] of [
+		["ssh: Could not resolve hostname box: Name or service not known", "noSuchHost"],
+		["ssh: connect to host box port 22: Connection refused", "sshRefused"],
+		["ssh: connect to host box port 22: Connection timed out", "sshTimedOut"],
+		["ssh: no pi-env daemon for freebsd-x64 here", "noDaemon"],
+		["something else", "sshFailed"],
+	] as const)
+		assert.equal(said(text).message.key, key, text);
 });
 
 test("what the setup says is shown without its secrets", () => {

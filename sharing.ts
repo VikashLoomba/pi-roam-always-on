@@ -1,12 +1,11 @@
 // This Pi shared with the computers let in (`Sharing`), as the Radius plugin's `RadiusRemote` shares it through Radius:
-// the gate and the computers' gateway behind the tunnel, the tunnel itself over tailcat or this Pi's Tailscale node, and
+// the gate behind the tunnel and the computers' gateway on Pi Roam's own server, the tunnel itself over tailcat or this Pi's Tailscale node, and
 // This device's port forwards on it. What is shared, and with whom, is the store's; it follows each change.
 //
 // Another computer's switch of its relay runs here too: the new relay is served beside the current one for the computer
 // that asked, until it reached this Pi over it and commits, or gives up (`relay-switch.ts` is its end).
 
 import { randomBytes } from "node:crypto";
-import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
 	arr,
@@ -27,7 +26,7 @@ import {
 	withAbortSignal,
 } from "@earendil-works/pi-roam/v1";
 import type { MachineForwards } from "@earendil-works/pi-roam/v1/ports";
-import { ServerRuntime } from "@earendil-works/pi-roam/v1/server";
+import { Http, type HttpContribution, ServerRuntime } from "@earendil-works/pi-roam/v1/server";
 import { type ForwardCarrier, ForwardCarriers } from "@earendil-works/pi-roam/v1/server/ports";
 import { SignInFlow } from "@earendil-works/pi-roam/v1/server/sign-in";
 import { type AgentGateway, Agents } from "./channel.ts";
@@ -39,9 +38,11 @@ import { GateServer } from "./gate.ts";
 import { Gateway } from "./gateway.ts";
 import { LinksStore } from "./links-store.ts";
 import { MachinePorts } from "./machine-ports.ts";
+import { messages } from "./messages.ts";
 import { log, ownName } from "./own-name.ts";
 import { hashOf, pairingCode } from "./pairing.ts";
 import { alwaysOnPlugin } from "./plugin.ts";
+import { alwaysOnError } from "./problems.ts";
 import { Queue } from "./queue.ts";
 import { identityOf } from "./remote-identities.ts";
 import { addressIn, Share } from "./share.ts";
@@ -138,15 +139,14 @@ export function serveSharing(host: FacetHost<PiRoamPrincipal>): void {
 
 		const servers = self.open(
 			async () => {
-				const dir = await ownDir(runtime.value.dataDir);
-				const gateway = await Gateway.open({
-					listen: join(dir, "agent.sock"),
+				const gateway = new Gateway({
 					connected: (hosts) => {
 						if (!own?.abortSignal?.aborted) online.set([...hosts]);
 					},
 				});
 				const proxy = new ForwardProxy({
 					gateway,
+					port,
 					ports: (computer) => ports.value.filter((each) => each.computer === computer).map((each) => each.port),
 				});
 				const gate = await GateServer.open({
@@ -164,24 +164,23 @@ export function serveSharing(host: FacetHost<PiRoamPrincipal>): void {
 					serve: (client, forward, rest) => proxy.serve(client, forward, rest),
 					hooks: { relayStatus, relayPrepare, relayCommit, relayAbort },
 				});
-				return {
-					gateway,
-					gate,
-					agentSocket: join(dir, "agent.sock"),
-					share: undefined as Share | undefined,
-					made: "",
-				};
+				const sockets = { ...gateway.http.sockets, ...proxy.sockets };
+				const served: HttpContribution = { ...gateway.http, sockets };
+				return { gateway, gate, served, share: undefined as Share | undefined, made: "" };
 			},
 			async (opened) => {
 				clearTimeout(expiry);
 				// The held links first, as the Radius plugin ends its own: a computer whose tunnel just stops isn't told.
 				await opened.gate.close();
-				await opened.gateway.close();
+				opened.gateway.close();
 				await queue.run(async () => opened.share?.close());
 			},
 		);
 		const agents = self.writable<AgentGateway | undefined>(undefined);
 		self.contribute(Agents, agents);
+		// Nothing until it is known who is let in.
+		const http = self.writable<HttpContribution>({});
+		self.contribute(Http, http);
 		self.on(rows, () => servers.value.gate.changed());
 		self.on(ports, () => servers.value.gate.changed());
 
@@ -192,16 +191,20 @@ export function serveSharing(host: FacetHost<PiRoamPrincipal>): void {
 			queue.run(async () => {
 				const context = await live.promise;
 				if (context.abortSignal?.aborted) return;
-				const { gateway, gate, agentSocket } = servers.value;
+				const { gateway, gate, served } = servers.value;
 				const relay = links.shareRelay.value;
 				const over = (kind: RelayKind) => [
 					...(relay === kind ? links.clients.value : []),
 					...(pending.value?.relay === kind ? [pending.value] : []),
 				];
 				gateway.setClients(paired().map(({ key, hash }) => ({ key, hash })));
-				await overTailcat(over("tailcat"), context).catch((error: Error) =>
-					log("share", `failed: ${error.message}`),
-				);
+				if (http.value !== served) http.set(served);
+				/** Reports what kept `relay` from serving; what the object's end cut short is no failure. */
+				const failed = (relay: RelayKind, error: unknown) => {
+					if (!context.abortSignal?.aborted)
+						reportError(`always-on: this Pi isn't served over ${relay}`, error, context);
+				};
+				await overTailcat(over("tailcat"), context).catch((error: unknown) => failed("tailcat", error));
 				const onTailscale = relay === "tailscale" || pending.value?.relay === "tailscale";
 				try {
 					await tailscale.use({ by: "sharing", on: onTailscale }, context);
@@ -211,13 +214,12 @@ export function serveSharing(host: FacetHost<PiRoamPrincipal>): void {
 						: {
 								page: await listening(context),
 								gate: gate.path,
-								agent: agentSocket,
 								https: links.tailscaleHttps.value && state !== null && permitsHttps(state),
 								allowedPeers: over("tailscale").map(({ key }) => key),
 							};
 					await tailscale.serve({ spec }, context);
 				} catch (error) {
-					log("tailscale", `failed: ${(error as Error).message}`);
+					failed("tailscale", error);
 				}
 			});
 		const overTailcat = async (
@@ -239,7 +241,6 @@ export function serveSharing(host: FacetHost<PiRoamPrincipal>): void {
 				port: await listening(context),
 				clients,
 				gateSocket: opened.gate.path,
-				agentSocket: opened.agentSocket,
 				tailcat: program,
 				log: (line) => log("share", line),
 			});
@@ -274,7 +275,7 @@ export function serveSharing(host: FacetHost<PiRoamPrincipal>): void {
 				return pairingCode({ address: await addressIn(await ownDir(runtime.value.dataDir), program), ...common });
 			}
 			const state = tailscale.node.value;
-			if (state === null || !reachable(state)) throw new Error("this Pi's Tailscale node isn't running yet");
+			if (state === null || !reachable(state)) throw alwaysOnError(messages.message("signInNode"), "");
 			const dnsName = links.tailscaleHttps.value && permitsHttps(state) ? state.certDomains[0] : undefined;
 			return pairingCode({
 				relay: "tailscale",

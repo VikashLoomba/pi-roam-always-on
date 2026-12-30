@@ -82,7 +82,6 @@ export const INITIAL_TS_SERVE: TsServeStatus = {
 export type TsServeSpec = {
 	readonly page: number;
 	readonly gate: string;
-	readonly agent: string;
 	readonly https: boolean;
 	readonly allowedPeers: readonly string[];
 };
@@ -225,7 +224,6 @@ export class TsNode {
 			cmd: "serve",
 			page: spec.page,
 			gate: spec.gate,
-			agent: spec.agent,
 			https: spec.https,
 			allowedPeers: [...spec.allowedPeers],
 		});
@@ -398,7 +396,6 @@ export class TsNode {
 				cmd: "serve",
 				page: spec.page,
 				gate: spec.gate,
-				agent: spec.agent,
 				https: spec.https,
 				allowedPeers: [...spec.allowedPeers],
 			});

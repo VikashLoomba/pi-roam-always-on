@@ -18,11 +18,13 @@ import { createServer, type Server } from "node:net";
 import { join } from "node:path";
 import type { LinkNow, MachineLinkState } from "./contract.ts";
 import { type ForwardPort, openForwardPort } from "./forward-port.ts";
-import { AGENT_PORT, GATE_PORT, PAGE_PORT } from "./gate.ts";
+import { GATE_PORT, PAGE_PORT } from "./gate.ts";
 import { answerLine, askLine, fields } from "./lines.ts";
 import { MachineAgent } from "./machine-agent.ts";
+import { messages } from "./messages.ts";
 import { closeProxy, openProxy, SignInGrants } from "./page-proxy.ts";
 import type { Pairing } from "./pairing.ts";
+import { problemOf } from "./problems.ts";
 import { keepLink, type Told } from "./remote-link.ts";
 import { Tailcat } from "./tailcat.ts";
 import type { TsPortMapping } from "./ts-helper.ts";
@@ -75,7 +77,6 @@ type TunnelHandle = {
 type Link = {
 	readonly tunnel: TunnelHandle;
 	readonly gate: { readonly host: string; readonly port: number };
-	readonly agent: { readonly host: string; readonly port: number };
 	readonly port: number;
 	readonly proxy: HttpServer;
 	readonly grants: SignInGrants;
@@ -178,7 +179,6 @@ export class Remote {
 		let proxy: HttpServer;
 		let tunnel: TunnelHandle;
 		let gateTarget: { readonly host: string; readonly port: number };
-		let agentTarget: { readonly host: string; readonly port: number };
 		if (transport.kind === "tailscale-direct") {
 			proxy = await openProxy({
 				port,
@@ -188,7 +188,6 @@ export class Remote {
 				grants,
 			});
 			gateTarget = { host: pairing.address, port: GATE_PORT };
-			agentTarget = { host: pairing.address, port: AGENT_PORT };
 			tunnel = {
 				pid: () => undefined,
 				restart: () => {},
@@ -197,7 +196,6 @@ export class Remote {
 		} else {
 			const page = await freePort(0);
 			const gate = await freePort(0);
-			const agent = await freePort(0);
 			proxy = await openProxy({
 				port,
 				tunnel: page,
@@ -206,7 +204,6 @@ export class Remote {
 				grants,
 			});
 			gateTarget = { host: "127.0.0.1", port: gate };
-			agentTarget = { host: "127.0.0.1", port: agent };
 			try {
 				if (transport.kind === "tailcat") {
 					const args = [
@@ -215,7 +212,6 @@ export class Remote {
 						pairing.address,
 						`${page}:${PAGE_PORT}`,
 						`${gate}:${GATE_PORT}`,
-						`${agent}:${AGENT_PORT}`,
 					];
 					const proc = new Tailcat(transport.tailcat, args, log);
 					tunnel = {
@@ -227,7 +223,6 @@ export class Remote {
 					const mappings = [
 						{ local: page, remote: PAGE_PORT },
 						{ local: gate, remote: GATE_PORT },
-						{ local: agent, remote: AGENT_PORT },
 					];
 					const { node } = transport;
 					await node.forward(mappings);
@@ -246,7 +241,6 @@ export class Remote {
 		const link: Link = {
 			tunnel,
 			gate: gateTarget,
-			agent: agentTarget,
 			port,
 			proxy,
 			grants,
@@ -275,7 +269,8 @@ export class Remote {
 				restart: () => tunnel.restart(),
 				told: (told) => this.#told(link, told),
 				askOlder: () => this.#askOlder(link),
-				offline: (problem) => changed({ kind: "unreachable", problem }),
+				offline: (details) =>
+					changed({ kind: "unreachable", problem: { message: messages.message("remoteAway"), details } }),
 			},
 			link.ended.signal,
 		);
@@ -284,14 +279,13 @@ export class Remote {
 	#startAgent(): void {
 		const link = this.#link;
 		if (link === undefined || this.#agent !== undefined || !this.#shareMachine) return;
-		const { pairing, computerName, daemon, agentState, log, machineChanged } = this.#options;
+		const { pairing, computerName, daemon, agentState, machineChanged } = this.#options;
 		this.#agent = new MachineAgent({
-			gateway: link.agent,
+			gateway: `http://127.0.0.1:${link.port}`,
 			token: pairing.token,
 			name: computerName,
 			daemon,
 			state: agentState,
-			log,
 			changed: machineChanged,
 		});
 	}
@@ -326,7 +320,9 @@ export class Remote {
 			if (this.#closed) return;
 			this.#options.changed({ kind: "paused" });
 			this.#timer = setTimeout(() => {
-				this.#connect().catch((error: Error) => this.#options.changed({ kind: "failed", problem: error.message }));
+				this.#connect().catch((error: unknown) =>
+					this.#options.changed({ kind: "failed", problem: problemOf(error, messages.message("linkFailed")) }),
+				);
 			}, STOPPED_MS);
 		});
 	}

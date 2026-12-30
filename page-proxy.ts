@@ -3,6 +3,9 @@
 // token and the origin the browser sees (`remote-mark.ts`), and the shared Pi verifies that as a relay. Both ends may
 // then use different ports.
 //
+// This computer's `pi-env agent` connects this way too, so the shared Pi's own server takes it (`gateway.ts`): what it asks
+// under `/v1/` is the plugin's there, whose addresses Pi Roam keeps under `/x/<plugin>/`.
+//
 // Signing in goes as through Radius: the shared Pi signs in whom the relay names (`remote-identities.ts`), and this end
 // lets only what this computer's user opened ask for it (`SignInGrants`).
 
@@ -13,6 +16,7 @@ import type { Duplex } from "node:stream";
 import { SIGN_IN_PREFIX } from "@earendil-works/pi-roam/v1/server/sign-in";
 import { fields } from "./lines.ts";
 import { hashOf, known } from "./pairing.ts";
+import { alwaysOnPlugin } from "./plugin.ts";
 import { SIGN_IN_PATH } from "./remote-identities.ts";
 import { markedHeaders } from "./remote-mark.ts";
 
@@ -96,7 +100,7 @@ export async function openProxy(options: ProxyOptions): Promise<Server> {
 			if (body === undefined) from.pipe(onward);
 			else onward.end(body);
 		};
-		if (from.method !== "POST" || !OWNER_LINK_POST.test(from.url ?? "")) return send(from.url, false);
+		if (from.method !== "POST" || !OWNER_LINK_POST.test(from.url ?? "")) return send(thereOf(from.url), false);
 		bodyOf(from).then(
 			(body) => (grants.take(body) ? send(SIGN_IN_PATH, true, body) : send(from.url, false, body)),
 			() => to.destroy(),
@@ -111,7 +115,7 @@ export async function openProxy(options: ProxyOptions): Promise<Server> {
 		const onward = connect(targetPort, targetHost, () => {
 			const lines = [];
 			for (let at = 0; at < headers.length; at += 2) lines.push(`${headers[at]}: ${headers[at + 1]}`);
-			onward.write(`${from.method} ${from.url} HTTP/1.1\r\n${lines.join("\r\n")}\r\n\r\n`);
+			onward.write(`${from.method} ${thereOf(from.url)} HTTP/1.1\r\n${lines.join("\r\n")}\r\n\r\n`);
 			onward.write(head);
 			onward.pipe(client);
 			client.pipe(onward);
@@ -132,6 +136,11 @@ export async function openProxy(options: ProxyOptions): Promise<Server> {
 		server.listen(port, "127.0.0.1", resolve);
 	});
 	return server;
+}
+
+/** Where the shared Pi serves path `path` of this port. */
+function thereOf(path = "/"): string {
+	return path.startsWith("/v1/") ? alwaysOnPlugin.route(path.slice(1)) : path;
 }
 
 /** The body of an owner link's post; rejects one too large or cut short. */

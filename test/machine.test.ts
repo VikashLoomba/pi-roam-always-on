@@ -17,7 +17,6 @@ import {
 	fauxToolCall,
 	Http,
 	OneThing,
-	piEnvDaemons,
 } from "@earendil-works/pi-roam/v1/server";
 import { machineHome } from "@earendil-works/pi-roam/v1/server/environments";
 import { ForwardCarriers } from "@earendil-works/pi-roam/v1/server/ports";
@@ -37,10 +36,9 @@ import {
 } from "@earendil-works/pi-roam/v1/testing";
 import { AlwaysOnKind, AlwaysOnMachine, type AlwaysOnMachineId } from "../contract.ts";
 import { askLine, fields } from "../lines.ts";
-import { MachineAgent } from "../machine-agent.ts";
 import { AlwaysOnTargets } from "../own.ts";
 import { relayed } from "../relayed.ts";
-import { pairWith } from "./paired-pi.ts";
+import { agentAt, endOf, pairWith } from "./paired-pi.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const PLUGIN_FILE = /^(plugin\.json|[^.].*\.(tsx?|css))$/;
@@ -117,24 +115,14 @@ describe("Always-on client machines in Pi Roam", () => {
 	});
 
 	async function connectMac(key: string, name: string, ctx: Context, signal: AbortSignal) {
-		const daemon = piEnvDaemons().local;
-		assert.ok(daemon !== undefined, "local pi-env daemon is required");
 		const token = await pairWith(server.dataDir, key, name, signal);
-		const state = await mkdtemp(join(tmpdir(), "aop-agent-"));
-		const running = new MachineAgent({
-			gateway: { path: join(server.dataDir, "always-on", "agent.sock") },
-			token,
-			name,
-			daemon,
-			state,
-			log: () => {},
-			changed: () => {},
-		});
+		const end = await endOf(() => server.port, token);
+		const running = await agentAt(end.gateway, token, name);
 		const agent = {
 			token,
 			close: async () => {
 				await running.close();
-				await rm(state, { recursive: true, force: true });
+				end.close();
 			},
 		};
 		const store = await thingsStore(server.host, ctx);

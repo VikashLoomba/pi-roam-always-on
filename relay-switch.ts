@@ -21,9 +21,11 @@ import { GATE_PORT } from "./gate.ts";
 import { askLine, fields } from "./lines.ts";
 import { LinksStore } from "./links-store.ts";
 import { LocalTailscale } from "./local-tailscale.ts";
+import { messages } from "./messages.ts";
 import { log, ownName } from "./own-name.ts";
 import { pairingOf } from "./pairing.ts";
 import { alwaysOnPlugin } from "./plugin.ts";
+import { alwaysOnError, problemOf } from "./problems.ts";
 import { freePort } from "./remote.ts";
 import { Remotes } from "./remotes.ts";
 import { Tailcat } from "./tailcat.ts";
@@ -32,7 +34,7 @@ import { TailscaleNode } from "./tailscale-node.ts";
 
 /** Moving a connected remote to another relay. */
 export const RelaySwitcher = alwaysOnPlugin.local("relay-switch", {
-	version: 1,
+	version: 2,
 	params: {},
 	members: {
 		now: RelaySwitch,
@@ -84,7 +86,7 @@ export function serveRelaySwitch(host: FacetHost<PiRoamPrincipal>): void {
 			if (relay === "tailcat") return { key: (await tailcat.ready({}, context)).key, tsMode: undefined };
 			const here = await local.refresh({}, context);
 			if (here !== null) return { key: here.nodeKey, tsMode: "system" };
-			if (from.relay === "tailscale") throw new Error("Local Tailscale isn't running on this computer.");
+			if (from.relay === "tailscale") throw alwaysOnError(messages.message("localTailscaleOff"), "");
 			// The owner's from here on: it stays, signed in, whether or not the switch succeeds.
 			await node.use({ by: "owner", on: true }, context);
 			const deadline = AbortSignal.timeout(SIGN_IN_MS);
@@ -97,7 +99,7 @@ export function serveRelaySwitch(host: FacetHost<PiRoamPrincipal>): void {
 					await until(node.node, (next) => next !== state, waiting);
 				} catch (error) {
 					if (!deadline.aborted) throw error;
-					throw new Error("timed out waiting for this computer to sign in to Tailscale");
+					throw alwaysOnError(messages.message("signInTimedOut"), "");
 				}
 			}
 		};
@@ -127,7 +129,7 @@ export function serveRelaySwitch(host: FacetHost<PiRoamPrincipal>): void {
 
 		const run = async (id: string, relay: RelayKind, context: Context, show: Show) => {
 			const from = await remotes.running({ id }, context);
-			if (from === null) throw new Error("remote must be connected to switch its relay");
+			if (from === null) throw alwaysOnError(messages.message("remoteNotConnected"), "");
 			const { name } = from;
 			show("preparing-local");
 			const { key, tsMode } = await prepareHere(relay, from, show, context);
@@ -137,8 +139,7 @@ export function serveRelaySwitch(host: FacetHost<PiRoamPrincipal>): void {
 				show("preparing-remote");
 				let ready: { readonly code: string; readonly httpsUrl: string | null } | undefined;
 				for (const since = Date.now(); ready === undefined; ) {
-					if (Date.now() - since > SIGN_IN_MS)
-						throw new Error(`timed out waiting for ${name} to finish Tailscale sign-in`);
+					if (Date.now() - since > SIGN_IN_MS) throw alwaysOnError(messages.message("signInTimedOut"), "");
 					const args = { relay, key, name: ownName() };
 					const said = fields(await remotes.ask({ id, ask: "relay-prepare", args, ms: 30_000 }, context));
 					asked = true;
@@ -189,7 +190,7 @@ export function serveRelaySwitch(host: FacetHost<PiRoamPrincipal>): void {
 			now: self.derive([now], ([state]) => state),
 			start: async ({ id, relay }, ctx) => {
 				const from = await remotes.running({ id }, ctx);
-				if (from === null) throw new Error("remote must be connected to switch its relay");
+				if (from === null) throw alwaysOnError(messages.message("remoteNotConnected"), "");
 				// Also from this computer's own node to the client that runs here, over the same relay.
 				if (from.relay === relay && !(relay === "tailscale" && from.tsMode === "embedded")) return null;
 				running?.abort();
@@ -204,9 +205,10 @@ export function serveRelaySwitch(host: FacetHost<PiRoamPrincipal>): void {
 					() => {
 						if (running === stop && !over()) now.set({ kind: "idle" });
 					},
-					(error: Error) => {
+					(error: unknown) => {
 						if (running !== stop || context.abortSignal?.aborted || over()) return;
-						now.set({ kind: "failed", remoteId: id, target: relay, problem: error.message });
+						const problem = problemOf(error, messages.message("switchFailed"));
+						now.set({ kind: "failed", remoteId: id, target: relay, problem });
 					},
 				);
 				return null;

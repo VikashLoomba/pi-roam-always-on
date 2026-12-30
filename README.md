@@ -36,7 +36,8 @@ of two ways:
 
 - **Over SSH (main path).** Type `user@host`. The plugin inspects the remote computer directly over SSH, shows any
   running Pis (including an already-running `vikash.always-on` plugin or provisioned Tailscale node), and installs only
-  what is missing. It uses your own SSH setup and asks for no password, so a key must work already. With Tailscale,
+  what is missing. It uses your own SSH setup and asks for no password, so a key must work already. The first time, it shows the
+  computer's key for you to check; keys you trust are kept in Pi's data folder, not in your `~/.ssh/known_hosts`. With Tailscale,
   the remote Pi's interactive login link appears right in the setup view.
 - **With a command (no-SSH fallback).** Run the shown [`setup.sh`](setup.sh) curl command on the other computer (with
   Tailscale, open the printed sign-in link) and paste the pairing code it prints.
@@ -53,10 +54,10 @@ The remote Pi has its own sessions, settings and model sign-ins: sign in to a mo
 
 In **Global → Settings → Always-on Pi** on the desktop app, turn on **Share this computer as a machine** under a remote
 Pi. The desktop app runs `pi-env agent`, the program that makes a computer a machine at Radius, with the remote Pi as
-its gateway over the active tunnel (port 82). The remote Pi adds this computer to its **Machines** list
+its gateway, through the same tunnel as its page. The remote Pi adds this computer to its **Machines** list
 (`vikash.always-on.machine`) so sessions there can run tools, terminals and Files on it, with your login shell's
 environment, while the desktop app is open. Revoking the computer on the remote Pi disconnects it and removes its
-machine. Both Pis need this plugin at 0.8.0 or later for it.
+machine. Both Pis need this plugin at 0.8.1 or later for it.
 
 A machine deleted on the remote Pi stays deleted, though its computer stays paired. **Add it back** beside that computer
 in the remote Pi's **Always-on Pi** settings makes it again.
@@ -89,7 +90,7 @@ own.
   (`RelayedIdentities`), as Radius does. Its sign-ins count only from that computer, show there as "Paired computer", and
   end when it is revoked. Only the app of the user who paired it can start one: another program or user of that computer
   that opens its port gets no sign-in. A computer whose plugin is older than 0.8.0 still signs in by an owner link.
-- Only the paired computers can reach ports 80/81/82 (enforced by Tailcat allowlist or Tailscale `WhoIs` peer nodekey
+- Only the paired computers can reach ports 80/81 (enforced by Tailcat allowlist or Tailscale `WhoIs` peer nodekey
   verification, plus per-client tokens). With Tailscale HTTPS on port 443, access is restricted to your tailnet and
   guarded by Pi Roam's own authentication.
 - Through the gate (81) the paired computers also reach the ports forwarded now, and no others. As with `ssh -L`, any

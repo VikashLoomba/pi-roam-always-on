@@ -13,5 +13,5 @@ export function ownName(): string {
 
 /** Says `line` of `name` in the server's log. */
 export function log(name: string, line: string): void {
-	console.log(`always-on: ${name}: ${line}`);
+	console.info(`always-on: ${name}: ${line}`);
 }

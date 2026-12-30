@@ -285,7 +285,6 @@ rl.on("close", () => process.exit(0));
 		node.serve({
 			page: 8799,
 			gate: "/tmp/gate.sock",
-			agent: "/tmp/agent.sock",
 			https: true,
 			allowedPeers: [`nodekey:${"b".repeat(64)}`],
 		});

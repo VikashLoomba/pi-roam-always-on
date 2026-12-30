@@ -1,6 +1,7 @@
 // Setting another computer up over this one's SSH (`RemoteSetup`): looking for its Pis, the owner's answers, then the
 // steps of `ssh.ts`, one setup at a time. Each step ends in a state of `Setup`. Server code of this plugin only.
 
+import { join } from "node:path";
 import {
 	type Context,
 	type FacetHost,
@@ -13,34 +14,39 @@ import {
 	untilAborted,
 	withAbortSignal,
 } from "@earendil-works/pi-roam/v1";
+import { ServerRuntime } from "@earendil-works/pi-roam/v1/server";
 import { RelayKind, Setup, type TailscaleClientMode } from "./contract.ts";
 import { LinksStore } from "./links-store.ts";
 import { LocalTailscale } from "./local-tailscale.ts";
+import { messages } from "./messages.ts";
 import { ownName } from "./own-name.ts";
 import { pairingCode } from "./pairing.ts";
 import { alwaysOnPlugin } from "./plugin.ts";
+import { alwaysOnError } from "./problems.ts";
 import {
+	addressOf,
 	type HostKeys,
-	hostKeys,
+	hostKeysOf,
 	inspectRemote,
+	overSsh,
 	provisionRemote,
+	sshProblemOf,
 	type Target,
 	targetOf,
 	trust,
-	UnknownHost,
 } from "./ssh.ts";
 import { TailcatClient } from "./tailcat-client.ts";
 import { TailscaleNode } from "./tailscale-node.ts";
 
 /** A setup of another computer over SSH. */
 export const RemoteSetup = alwaysOnPlugin.local("setup", {
-	version: 1,
+	version: 2,
 	params: {},
 	members: {
 		now: Setup,
 		/** Looks for Pis on `target`. */
 		look: method(obj({ target: str() }), nul()),
-		/** Records the shown keys of an unknown computer as known, and looks again. */
+		/** Trusts the shown keys of an unknown computer, and looks again. */
 		trustHost: method(obj({}), nul()),
 		/** Sets the looked-at computer up with its Pi `pi` (`null`: the one that runs) over `relay`. */
 		install: method(obj({ pi: union([str(), nul()]), relay: RelayKind }), nul()),
@@ -57,6 +63,7 @@ const LINES = 12;
 /** Serves `RemoteSetup` on `host`. */
 export function serveSetup(host: FacetHost<PiRoamPrincipal>): void {
 	host.serve(RemoteSetup, (_params, self) => {
+		const runtime = self.registry(ServerRuntime);
 		const store = self.get(LinksStore, {});
 		const local = self.get(LocalTailscale, {});
 		const tailcat = self.get(TailcatClient, {});
@@ -85,25 +92,31 @@ export function serveSetup(host: FacetHost<PiRoamPrincipal>): void {
 			};
 			void live.promise
 				.then((ctx) => step(withAbortSignal(stop.signal, ctx), show))
-				.then(show, (error: Error) => {
+				.then(show, (error: unknown) => {
 					const lines = now.value.kind === "running" ? now.value.lines : [];
-					show({ kind: "failed", target, problem: error.message, lines });
+					show({ kind: "failed", target, problem: sshProblemOf(error), lines });
 				});
 		};
 
+		/** Where `target` is reached; the keys Pi trusts are in a file of the plugin's own. */
+		const addressTo = (target: Target) => addressOf(target, join(runtime.value.dataDir, "always-on", "known_hosts"));
 		const look = (text: string) => {
 			const target = targetOf(text);
 			looked = target;
 			start(text, async (context, show) => {
 				show({ kind: "looking", target: text });
-				try {
-					const { installed, pis } = await inspectRemote(target, context.abortSignal!, LOOK_MS);
-					return { kind: "choose", target: text, installed, pis };
-				} catch (error) {
-					if (!(error instanceof UnknownHost)) throw error;
-					keys = await hostKeys(target);
-					return { kind: "unknownHost", target: text, fingerprints: [...keys.fingerprints] };
+				const address = addressTo(target);
+				const found = await hostKeysOf(address);
+				if (found.match !== "trusted") {
+					keys = found;
+					const { match, fingerprints, trusted } = found;
+					const shown = { fingerprints: [...fingerprints], trusted: [...trusted] };
+					return { kind: "unknownHost", target: text, match, ...shown };
 				}
+				const { installed, pis } = await overSsh(address, (connection) =>
+					inspectRemote(connection, context.abortSignal!, LOOK_MS),
+				);
+				return { kind: "choose", target: text, installed, pis };
 			});
 		};
 
@@ -118,7 +131,7 @@ export function serveSetup(host: FacetHost<PiRoamPrincipal>): void {
 			await node.use({ by: "owner", on: true }, context);
 			const state = node.node.value;
 			if (state?.state !== "Running" || state.nodeKey === null)
-				throw new Error("Sign in this computer's embedded Tailscale node first.");
+				throw alwaysOnError(messages.message("signInNode"), "");
 			return { key: state.nodeKey, tsMode: "embedded" };
 		};
 
@@ -130,17 +143,18 @@ export function serveSetup(host: FacetHost<PiRoamPrincipal>): void {
 			},
 			trustHost: async () => {
 				const { value } = now;
-				if (value.kind !== "unknownHost" || keys === undefined) throw new Error("no computer to trust");
+				if (value.kind !== "unknownHost" || keys === undefined || looked === undefined)
+					throw alwaysOnError(messages.message("lookFirst"), "");
 				const shown = keys;
 				keys = undefined;
-				await trust(shown);
+				await trust(addressTo(looked), shown);
 				look(value.target);
 				return null;
 			},
 			install: async ({ pi, relay }) => {
 				const { value } = now;
 				const target = looked;
-				if (value.kind !== "choose" || target === undefined) throw new Error("look for the computer's Pis first");
+				if (value.kind !== "choose" || target === undefined) throw alwaysOnError(messages.message("lookFirst"), "");
 				if (pi !== null && !/^[a-z0-9][a-z0-9-]{0,40}$/.test(pi)) throw new Error("not a Pi's name");
 				const { target: text } = value;
 				start(text, async (context, show) => {
@@ -150,22 +164,23 @@ export function serveSetup(host: FacetHost<PiRoamPrincipal>): void {
 						show({ kind: "running", target: text, lines, ...(authUrl === undefined ? {} : { authUrl }) });
 					running();
 					const { key, tsMode } = await keyOver(relay, context);
-					const pairing = await provisionRemote({
-						target,
-						pi: pi ?? undefined,
-						relay,
-						clientKey: key,
-						clientName: ownName(),
-						onLine: (each) => {
-							lines = [...lines, each].slice(-LINES);
-							running();
-						},
-						onAuthUrl: (url) => {
-							authUrl = url;
-							running();
-						},
-						signal: context.abortSignal!,
-					});
+					const pairing = await overSsh(addressTo(target), (connection) =>
+						provisionRemote(connection, {
+							pi: pi ?? undefined,
+							relay,
+							clientKey: key,
+							clientName: ownName(),
+							onLine: (each) => {
+								lines = [...lines, each].slice(-LINES);
+								running();
+							},
+							onAuthUrl: (url) => {
+								authUrl = url;
+								running();
+							},
+							signal: context.abortSignal!,
+						}),
+					);
 					const code = pairingCode(pairing);
 					const name = await store.add({ code, ...(tsMode === undefined ? {} : { tsMode }) }, context);
 					return { kind: "done", target: text, name };

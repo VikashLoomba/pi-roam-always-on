@@ -15,8 +15,10 @@ import {
 } from "@earendil-works/pi-roam/v1";
 import { ServerRuntime } from "@earendil-works/pi-roam/v1/server";
 import { Computer } from "./contract.ts";
+import { messages } from "./messages.ts";
 import { log, ownName } from "./own-name.ts";
 import { alwaysOnPlugin } from "./plugin.ts";
+import { alwaysOnError, problemOf } from "./problems.ts";
 import { ensureTailcat, genkey } from "./tailcat.ts";
 
 /** The program's path, and this computer's key with the file that holds its secret half. */
@@ -27,7 +29,7 @@ export type TailcatTools = Static<typeof TailcatTools>;
 
 /** tailcat on this computer: how it stands, and `ready`, once it is there. */
 export const TailcatClient = alwaysOnPlugin.local("tailcat-client", {
-	version: 1,
+	version: 2,
 	params: {},
 	members: { computer: Computer, ready: method(obj({}), TailcatTools) },
 });
@@ -73,10 +75,11 @@ export function serveTailcatClient(host: FacetHost<PiRoamPrincipal>): void {
 					computer.set({ kind: "ready", key: made.key, command: setupCommand(made.key, "tailcat") });
 					return made;
 				},
-				(error: Error) => {
+				(error: unknown) => {
 					tools = undefined;
-					computer.set({ kind: "failed", problem: error.message });
-					throw error;
+					const problem = problemOf(error, messages.message("tailcatFailed"));
+					computer.set({ kind: "failed", problem });
+					throw alwaysOnError(problem.message, problem.details);
 				},
 			);
 			return tools;

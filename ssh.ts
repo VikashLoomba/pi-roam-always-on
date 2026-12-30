@@ -1,28 +1,43 @@
-// First-class SSH provisioning in TypeScript: uses this computer's own SSH setup (keys, agent, config) in BatchMode,
-// never asking for a password. Inspects remote Pis with structured parsing in TypeScript and runs focused, typed steps
-// (install Pi Roam if missing, reuse or start a Pi, install/upgrade the plugin only when needed, let this computer in
-// with the plugin's commands (`commands.ts`), and configure start-at-boot only for newly started Pis).
+// Setting another computer up over SSH, through pi-env's own connection (`sshConnection`) as the SSH plugin reaches its
+// hosts (`connector.ts`, `tester.ts`): by this computer's own SSH setup (its keys, agent and config, the plugin's `system`
+// sign-in), never asking for a password. Which keys are trusted is Pi's own list, never this user's `known_hosts`: a
+// computer's key is shown at first contact, and nothing runs there before the owner trusts it.
+//
+// On the computer it looks for Pis and takes only the steps that are missing: Pi Roam installed, a Pi started, the plugin
+// installed or updated, this computer let in with the plugin's commands (`commands.ts`), and, for a Pi it started, the
+// start at boot.
 
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFile, mkdir } from "node:fs/promises";
+import { lookup } from "node:dns/promises";
+import { readFile } from "node:fs/promises";
+import { Socket } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { promisify } from "node:util";
+import { type MessageData, PluginError, type Problem } from "@earendil-works/pi-roam/v1";
+import {
+	acceptHostKey,
+	type Connection,
+	forgetHostKey,
+	openProcess,
+	piEnvDaemons,
+	type SshTarget,
+	scanHostKey,
+	sshConnection,
+} from "@earendil-works/pi-roam/v1/server";
 import type { RelayKind, RemotePi } from "./contract.ts";
+import { fingerprintOf } from "./fingerprint.ts";
 import { fields } from "./lines.ts";
+import { messages } from "./messages.ts";
 import { type Pairing, pairingOf } from "./pairing.ts";
-
-const run = promisify(execFile);
+import { alwaysOnError, isAlwaysOnError, problemOf } from "./problems.ts";
 
 const DEFAULT_SOURCE = "git:github.com/VikashLoomba/pi-roam-always-on";
 const INSTALLER_URL = "https://pi.dev/roam/install.sh";
 const PLUGIN_NAME = "vikash.always-on";
 
-/** ssh doesn't know the computer. */
-export class UnknownHost extends Error {}
-
-export type Target = { readonly host: string; readonly port: number | undefined };
+/** A computer to set up, as the owner names it. */
+export type Target = { readonly host: string; readonly user: string | undefined; readonly port: number | undefined };
 
 export type RemoteInspection = {
 	readonly installed: boolean;
@@ -30,7 +45,6 @@ export type RemoteInspection = {
 };
 
 export type ProvisionOptions = {
-	readonly target: Target;
 	readonly pi: string | undefined;
 	readonly relay: RelayKind;
 	readonly clientKey: string;
@@ -44,11 +58,194 @@ export type ProvisionOptions = {
 
 /** `text` as `[user@]host[:port]`: never an option of ssh, nor anything a shell reads. */
 export function targetOf(text: string): Target {
-	const found = /^((?:[A-Za-z0-9_][\w.-]*@)?[A-Za-z0-9][\w.-]*)(?::(\d{1,5}))?$/.exec(text.trim());
-	const port = found?.[2] === undefined ? undefined : Number(found[2]);
-	if (found?.[1] === undefined || (port !== undefined && (port < 1 || port > 65535)))
-		throw new Error("Name the computer as user@host, user@host:port, or a name in your SSH config.");
-	return { host: found[1], port };
+	const found = /^(?:([A-Za-z0-9_][\w.-]*)@)?([A-Za-z0-9][\w.-]*)(?::(\d{1,5}))?$/.exec(text.trim());
+	const port = found?.[3] === undefined ? undefined : Number(found[3]);
+	if (found?.[2] === undefined || (port !== undefined && (port < 1 || port > 65535)))
+		throw alwaysOnError(messages.message("badTarget"), "");
+	return { host: found[2], user: found[1], port };
+}
+
+/** `target` as pi-env reaches it by this computer's own SSH setup, its keys trusted in `knownHostsFile`. */
+export function addressOf({ host, user, port }: Target, knownHostsFile: string): SshTarget {
+	return {
+		host,
+		...(user === undefined ? {} : { user }),
+		...(port === undefined ? {} : { port }),
+		knownHostsFile,
+		hostKeyAlias: `always-on-${host}${port === undefined ? "" : `-${port}`}`,
+	};
+}
+
+/** Where ssh goes for an address by this user's configuration. */
+type Route = {
+	readonly hostname: string;
+	readonly port: number;
+	/** Whether the configuration goes through a jump host or a proxy command. */
+	readonly proxy: boolean;
+};
+
+/** `address`'s route by this user's configuration, as the SSH plugin reads it (`route.ts`). */
+async function routeOf(address: SshTarget): Promise<Route> {
+	const args = [
+		"-G",
+		...(address.user === undefined ? [] : ["-l", address.user]),
+		...(address.port === undefined ? [] : ["-p", String(address.port)]),
+		"--",
+		address.host,
+	];
+	const printed = await new Promise<string>((resolve, reject) => {
+		execFile("ssh", args, (error, stdout, stderr) =>
+			error === null ? resolve(stdout) : reject(new Error(`ssh: no route to ${address.host}: ${stderr.trim()}`)),
+		);
+	});
+	const option = (name: string) => {
+		const line = printed.split("\n").find((one) => one.startsWith(`${name} `));
+		return line?.slice(name.length + 1).trim();
+	};
+	const through = (value: string | undefined) => value !== undefined && value !== "" && value !== "none";
+	return {
+		hostname: option("hostname") ?? address.host,
+		port: Number(option("port") ?? address.port ?? 22),
+		proxy: through(option("proxyjump")) || through(option("proxycommand")),
+	};
+}
+
+/** How long reaching a computer may take. */
+const REACH_MS = 10_000;
+
+/**
+ * Reaches the computer at `address`, its name and then its port, as the SSH plugin's test does first (`tester.ts`): what
+ * is wrong with either is said before its keys are asked for. One behind a proxy is left to the connection.
+ */
+async function reach(address: SshTarget): Promise<void> {
+	const route = await routeOf(address);
+	if (route.proxy) return;
+	let ip: string;
+	try {
+		ip = (await lookup(route.hostname)).address;
+	} catch (error) {
+		throw alwaysOnError(messages.message("noSuchHost"), String(error));
+	}
+	await new Promise<void>((resolve, reject) => {
+		const socket = new Socket();
+		socket.setTimeout(REACH_MS);
+		socket.once("connect", () => {
+			socket.destroy();
+			resolve();
+		});
+		socket.once("timeout", () => {
+			socket.destroy();
+			reject(alwaysOnError(messages.message("sshTimedOut"), `no answer from ${ip} port ${route.port}`));
+		});
+		socket.once("error", (error: NodeJS.ErrnoException) =>
+			reject(
+				alwaysOnError(
+					error.code === "ECONNREFUSED"
+						? messages.message("sshRefused")
+						: error.code === "ETIMEDOUT"
+							? messages.message("sshTimedOut")
+							: messages.message("sshUnreachable"),
+					error.message,
+				),
+			),
+		);
+		socket.connect(route.port, ip);
+	});
+}
+
+/** The keys a computer presents: their `known_hosts` lines and fingerprints, and how they stand. */
+export type HostKeys = {
+	/** `trusted` in Pi's own list, or `changed` from it; without one there, `known` to this user's `known_hosts` or `new`. */
+	readonly match: "trusted" | "changed" | "known" | "new";
+	readonly lines: readonly string[];
+	readonly fingerprints: readonly string[];
+	/** The fingerprints of the keys Pi trusts for it. */
+	readonly trusted: readonly string[];
+};
+
+/** The keys the computer at `address` presents now, against the trusted ones. */
+export async function hostKeysOf(address: SshTarget): Promise<HostKeys> {
+	await reach(address);
+	const { lines } = await scanHostKey(address);
+	const presented = lines.map((line) => line.trim().split(/\s+/).slice(1, 3).join(" "));
+	const trusted = (await readFile(address.knownHostsFile, "utf8").catch(() => ""))
+		.split("\n")
+		.filter((line) => line.startsWith(`${address.hostKeyAlias} `))
+		.map((line) => line.trim().split(/\s+/).slice(1, 3).join(" "));
+	const found = (match: HostKeys["match"]): HostKeys => ({
+		match,
+		lines,
+		fingerprints: presented.map(shownKey),
+		trusted: trusted.map(shownKey),
+	});
+	if (presented.some((key) => trusted.includes(key))) return found("trusted");
+	if (trusted.length > 0) return found("changed");
+	const known = await knownToUser(address);
+	return found(presented.some((key) => known.includes(key)) ? "known" : "new");
+}
+
+/** `key` (`<type> <key>`) as the owner compares it: its type and fingerprint. */
+function shownKey(key: string): string {
+	const { type, fingerprint } = fingerprintOf(key);
+	return `${type} ${fingerprint}`;
+}
+
+/** Trusts `keys` for the computer at `address`, in place of the ones it had. */
+export async function trust(address: SshTarget, keys: HostKeys): Promise<void> {
+	if (keys.match === "changed") await forgetHostKey(address);
+	await acceptHostKey(address, keys.lines);
+}
+
+/** The keys this user's `~/.ssh/known_hosts` holds for `address` (`ssh-keygen -F`), as `<type> <key>`. */
+async function knownToUser(address: SshTarget): Promise<readonly string[]> {
+	const name = address.port === undefined || address.port === 22 ? address.host : `[${address.host}]:${address.port}`;
+	const printed = await new Promise<string>((resolve) =>
+		execFile("ssh-keygen", ["-F", name, "-f", join(homedir(), ".ssh", "known_hosts")], (error, stdout) =>
+			resolve(error === null ? stdout : ""),
+		),
+	);
+	return printed
+		.split("\n")
+		.filter((line) => line !== "" && !line.startsWith("#"))
+		.map((line) => line.trim().split(/\s+/).slice(1, 3).join(" "));
+}
+
+/** Does `work` over a connection to the computer at `address`, ended after it. */
+export async function overSsh<T>(address: SshTarget, work: (connection: Connection) => Promise<T>): Promise<T> {
+	const { connection } = sshConnection({
+		...address,
+		binary: (remote) => {
+			const daemon = piEnvDaemons().for(remote);
+			if (daemon === undefined) throw new Error(`ssh: no pi-env daemon for ${remote.platform}-${remote.arch} here`);
+			return daemon;
+		},
+	});
+	try {
+		return await work(connection);
+	} finally {
+		// Awaited: a detection or deployment under way stops, and its ssh and the daemon's are gone before this ends.
+		await connection.close();
+	}
+}
+
+/** The problem `error` is, a failure of an `ssh` connection as the SSH plugin says it (`problems.ts`). */
+export function sshProblemOf(error: unknown): Problem {
+	if (isAlwaysOnError(error) || error instanceof PluginError) return problemOf(error, messages.message("setupFailed"));
+	const text = error instanceof Error ? error.message : String(error);
+	return { message: messageOf(text), details: text.trim() };
+}
+
+/** The plain words for a failure whose own words are `text`. */
+function messageOf(text: string): MessageData {
+	const denied = /Permission denied \(([^)]*)\)/.exec(text);
+	if (denied !== null) return messages.message("sshSignInRefused", denied[1]!.split(",").join(", "));
+	if (/Could not resolve hostname|nodename nor servname|Name or service not known/i.test(text))
+		return messages.message("noSuchHost");
+	if (/Connection refused/i.test(text)) return messages.message("sshRefused");
+	if (/timed out/i.test(text)) return messages.message("sshTimedOut");
+	const daemon = /no pi-env daemon for (\S+)/.exec(text);
+	if (daemon !== null) return messages.message("noDaemon", daemon[1]!);
+	return messages.message("sshFailed");
 }
 
 /**
@@ -123,78 +320,62 @@ const PAIR_PROGRAM = [
 	"})().catch((error) => { console.error(error.message); process.exit(1); });",
 ].join("\n");
 
-type SshRunOptions = {
-	readonly stdin?: string;
-	readonly onStderr?: (line: string) => void;
+type RunOptions = {
+	readonly onLine?: (line: string) => void;
 	readonly signal: AbortSignal;
 	readonly timeoutMs: number;
 };
 
-/** Runs a POSIX shell snippet on `target` over BatchMode SSH, returning stdout or throwing on non-zero exit. */
-function runSsh(target: Target, script: string, options: SshRunOptions): Promise<string> {
-	const { host, port } = target;
-	return new Promise((resolve, reject) => {
-		const child = spawn(
-			"ssh",
-			[
-				"-T",
-				"-o",
-				"BatchMode=yes",
-				"-o",
-				"StrictHostKeyChecking=yes",
-				"-o",
-				"ConnectTimeout=15",
-				"-o",
-				"ServerAliveInterval=15",
-				"-o",
-				"ClearAllForwardings=yes",
-				...(port === undefined ? [] : ["-p", String(port)]),
-				"--",
-				host,
-				`sh -eu -c ${quoted(script)}`,
-			],
-			{
-				stdio: ["pipe", "pipe", "pipe"],
-				signal: AbortSignal.any([options.signal, AbortSignal.timeout(options.timeoutMs)]),
-			},
-		);
-		let out = "";
-		let last = "";
-		let rest = "";
-		let unknown = false;
-		child.stdin.on("error", () => {});
-		if (options.stdin !== undefined) child.stdin.end(options.stdin);
-		else child.stdin.end();
-		child.stdout.setEncoding("utf8").on("data", (text: string) => {
-			if (out.length < 256 * 1024) out += text;
-		});
-		const said = (text: string) => {
-			const shown = shownLine(text);
-			if (shown === "") return;
-			if (/^No .* host key is known for /.test(shown)) unknown = true;
-			last = shown;
-			options.onStderr?.(shown);
-		};
-		child.stderr.setEncoding("utf8").on("data", (text: string) => {
-			const lines = (rest + text).split(/[\r\n]+/);
+/** Runs POSIX shell script `script` on the computer behind `connection`; its output. Its last words say why it failed. */
+async function runThere(connection: Connection, script: string, options: RunOptions): Promise<string> {
+	const signal = AbortSignal.any([options.signal, AbortSignal.timeout(options.timeoutMs)]);
+	const { home } = await connection.info(signal);
+	const [out, err] = [new TextDecoder(), new TextDecoder()];
+	let output = "";
+	let last = "";
+	let rest = "";
+	const said = (text: string) => {
+		const shown = shownLine(text);
+		if (shown === "") return;
+		last = shown;
+		options.onLine?.(shown);
+	};
+	const running = await openProcess(connection, {
+		cwd: home,
+		argv: ["sh", "-eu", "-c", script],
+		onStdout: (bytes) => {
+			if (output.length < 256 * 1024) output += out.decode(bytes, { stream: true });
+		},
+		onStderr: (bytes) => {
+			const lines = (rest + err.decode(bytes, { stream: true })).split(/[\r\n]+/);
 			rest = (lines.pop() ?? "").slice(-2000);
 			for (const each of lines) said(each);
-		});
-		child.once("error", (error) =>
-			reject(error.name === "AbortError" && !options.signal.aborted ? new Error("it took too long") : error),
-		);
-		child.once("close", (code) => {
-			said(rest);
-			if (code === 0) resolve(out);
-			else if (unknown) reject(new UnknownHost("ssh doesn't know this computer"));
-			else reject(new Error(last === "" ? `ssh ended with ${code}` : last.replace(/^always-on: /, "")));
-		});
+		},
 	});
+	running.closeStdin();
+	const stop = () => running.close();
+	signal.addEventListener("abort", stop, { once: true });
+	try {
+		signal.throwIfAborted();
+		const code = await running.exited;
+		said(rest);
+		if (code === 0) return output;
+		throw alwaysOnError(
+			messages.message("setupFailed"),
+			last === "" ? `it ended with ${code}` : last.replace(/^always-on: /, ""),
+		);
+	} catch (error) {
+		options.signal.throwIfAborted();
+		if (signal.aborted) throw alwaysOnError(messages.message("sshTimedOut"), last);
+		throw error;
+	} finally {
+		signal.removeEventListener("abort", stop);
+	}
 }
 
-/** Inspects `target` over SSH in one roundtrip: Pi Roam presence, Pis, and each plugin's version and status. */
+/** Looks at the computer behind `connection`: Pi Roam, its Pis, and each plugin's version and status. */
 export async function inspectRemote(
-	target: Target,
+	connection: Connection,
 	signal: AbortSignal,
 	timeoutMs = 60_000,
 ): Promise<RemoteInspection> {
@@ -225,7 +406,7 @@ export async function inspectRemote(
 		"  fi",
 		"done",
 	].join("\n");
-	const stdout = await runSsh(target, script, { signal, timeoutMs });
+	const stdout = await runThere(connection, script, { signal, timeoutMs });
 	return parseRemoteInspection(stdout);
 }
 
@@ -291,18 +472,18 @@ export function needsPluginUpdate(version: string | undefined): boolean {
 }
 
 /**
- * Provisions and pairs `target` over SSH in typed TypeScript steps, reusing any running Pi, compatible plugin, and
- * already-provisioned Tailscale node without unnecessarily reloading the server.
+ * Sets the computer behind `connection` up and pairs with it, step by step, reusing a Pi that runs, a plugin that can
+ * pair and a Tailscale node that is there, so no server reloads needlessly.
  */
-export async function provisionRemote(options: ProvisionOptions): Promise<Pairing> {
-	const { target, relay, clientKey, clientName, tsHostname, onLine, onAuthUrl, signal } = options;
+export async function provisionRemote(connection: Connection, options: ProvisionOptions): Promise<Pairing> {
+	const { relay, clientKey, clientName, tsHostname, onLine, onAuthUrl, signal } = options;
 	const source = options.source ?? process.env.ALWAYS_ON_SOURCE ?? DEFAULT_SOURCE;
 	if (!/^nodekey:[0-9a-f]{64}$/.test(clientKey)) throw new Error("invalid client key");
 	if (options.pi !== undefined && !/^[a-z0-9][a-z0-9-]{0,40}$/.test(options.pi)) throw new Error("not a Pi's name");
 	const safeLabel = clientName.replace(/[^A-Za-z0-9 ._-]/g, "").slice(0, 60) || "Computer";
 
 	// 1. Inspect current state so we only run missing steps.
-	let inspection = await inspectRemote(target, signal);
+	let inspection = await inspectRemote(connection, signal);
 
 	if (!inspection.installed) {
 		onLine(`installing Pi Roam from ${INSTALLER_URL}`);
@@ -316,8 +497,8 @@ export async function provisionRemote(options: ProvisionOptions): Promise<Pairin
 			'PATH="$HOME/.local/bin:$PATH"; hash -r',
 			"command -v pi-roam >/dev/null 2>&1 || { echo 'Pi Roam installed, but pi-roam is not on PATH' >&2; exit 1; }",
 		].join("\n");
-		await runSsh(target, installRoamScript, { onStderr: onLine, signal, timeoutMs: 10 * 60_000 });
-		inspection = await inspectRemote(target, signal);
+		await runThere(connection, installRoamScript, { onLine, signal, timeoutMs: 10 * 60_000 });
+		inspection = await inspectRemote(connection, signal);
 	}
 
 	// 2. Choose the target Pi and start it only if not already running.
@@ -326,7 +507,7 @@ export async function provisionRemote(options: ProvisionOptions): Promise<Pairin
 		const running = inspection.pis.filter((p) => p.running);
 		if (running.length === 0) piName = "default";
 		else if (running.length === 1) piName = running[0]!.name;
-		else throw new Error(`several Pis run there (${running.map((p) => p.name).join(", ")}); choose one`);
+		else throw alwaysOnError(messages.message("chooseOne", running.map((p) => p.name).join(", ")), "");
 	}
 	const existingPi = inspection.pis.find((p) => p.name === piName);
 	let startedByUs = false;
@@ -344,7 +525,7 @@ export async function provisionRemote(options: ProvisionOptions): Promise<Pairin
 			"  sleep 1",
 			"done",
 		].join("\n");
-		await runSsh(target, startScript, { onStderr: onLine, signal, timeoutMs: 90_000 });
+		await runThere(connection, startScript, { onLine, signal, timeoutMs: 90_000 });
 		startedByUs = true;
 	}
 
@@ -362,14 +543,14 @@ export async function provisionRemote(options: ProvisionOptions): Promise<Pairin
 			`pi-roam plugin install ${quoted(source)} --yes --pi ${quoted(piName)} </dev/null >&2`,
 		].join("\n");
 		onLine(`installing the plugin from ${source}`);
-		await runSsh(target, installPluginScript, { onStderr: onLine, signal, timeoutMs: 5 * 60_000 });
+		await runThere(connection, installPluginScript, { onLine, signal, timeoutMs: 5 * 60_000 });
 	} else if (needsPluginUpdate(pluginVersion)) {
 		onLine(`updating the always-on plugin (${pluginVersion})`);
 		const updateScript = [
 			ROAM_PATH_PREAMBLE,
 			`pi-roam plugin update ${quoted(source)} --pi ${quoted(piName)} </dev/null >&2`,
 		].join("\n");
-		await runSsh(target, updateScript, { onStderr: onLine, signal, timeoutMs: 5 * 60_000 });
+		await runThere(connection, updateScript, { onLine, signal, timeoutMs: 5 * 60_000 });
 	} else {
 		onLine(`using the running always-on plugin (${pluginVersion})`);
 	}
@@ -399,8 +580,8 @@ export async function provisionRemote(options: ProvisionOptions): Promise<Pairin
 	].join("\n");
 
 	const code = (
-		await runSsh(target, pairScript, {
-			onStderr: (line) => {
+		await runThere(connection, pairScript, {
+			onLine: (line) => {
 				const authMatch = /^AUTH (https:\/\/\S+)$/.exec(line);
 				if (authMatch?.[1] !== undefined) onAuthUrl(authMatch[1]);
 				else onLine(line);
@@ -441,7 +622,7 @@ export async function provisionRemote(options: ProvisionOptions): Promise<Pairin
 			"fi",
 			'systemctl --user daemon-reload && systemctl --user enable "$unit" >/dev/null 2>&1 && loginctl enable-linger >/dev/null 2>&1 || true',
 		].join("\n");
-		await runSsh(target, bootScript, { onStderr: onLine, signal, timeoutMs: 20_000 }).catch(() => {});
+		await runThere(connection, bootScript, { onLine, signal, timeoutMs: 20_000 }).catch(() => {});
 	}
 
 	return pairing;
@@ -462,50 +643,4 @@ export function shownLine(text: string): string {
 
 function quoted(arg: string): string {
 	return `'${arg.replaceAll("'", `'\\''`)}'`;
-}
-
-export type HostKeys = { readonly lines: string; readonly fingerprints: string[] };
-
-/** The keys the computer answers with now, as `known_hosts` lines, and their fingerprints. */
-export async function hostKeys({ host, port }: Target): Promise<HostKeys> {
-	const { stdout } = await run("ssh", ["-G", ...(port === undefined ? [] : ["-p", String(port)]), "--", host]);
-	const config = new Map(stdout.split("\n").map((line) => [line.split(" ")[0], line.slice(line.indexOf(" ") + 1)]));
-	const name = config.get("hostname");
-	// Through a jump the keys can't be asked for directly.
-	if (
-		name === undefined ||
-		(config.get("proxyjump") ?? "none") !== "none" ||
-		(config.get("proxycommand") ?? "none") !== "none"
-	)
-		throw new Error(
-			`This computer hasn't connected to ${host} before. Run "ssh ${host}" once in Terminal, then try again.`,
-		);
-	const scanned = await run("ssh-keyscan", ["-T", "10", "-p", config.get("port") ?? "22", "--", name]).catch(() => ({
-		stdout: "",
-	}));
-	const lines = scanned.stdout
-		.split("\n")
-		.filter((line) => line !== "" && !line.startsWith("#"))
-		.join("\n");
-	if (lines === "") throw new Error(`${name} gave no SSH host key`);
-	return { lines: `${lines}\n`, fingerprints: await fingerprintsOf(lines) };
-}
-
-function fingerprintsOf(lines: string): Promise<string[]> {
-	return new Promise((resolve, reject) => {
-		const child = execFile("ssh-keygen", ["-l", "-f", "-"], (error, stdout) => {
-			if (error) return reject(error);
-			// "256 SHA256:… host (ED25519)"
-			const shown = stdout.split("\n").map((line) => line.split(" "));
-			resolve(shown.filter((parts) => parts.length >= 4).map((parts) => `${parts.at(-1)} ${parts[1]}`));
-		});
-		child.stdin?.end(`${lines}\n`);
-	});
-}
-
-/** Records `keys` in this user's known hosts. */
-export async function trust({ lines }: HostKeys): Promise<void> {
-	const dir = join(homedir(), ".ssh");
-	await mkdir(dir, { recursive: true, mode: 0o700 });
-	await appendFile(join(dir, "known_hosts"), `\n${lines}`, { mode: 0o600 });
 }

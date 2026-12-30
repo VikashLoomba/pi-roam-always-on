@@ -17,10 +17,11 @@ import {
 	useMessages,
 	ValueRow,
 } from "@earendil-works/pi-roam/v1/web";
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import type { AlwaysOnKind, RelayKind, RelaySwitch, RemoteRow, TailscaleStatus } from "./contract.ts";
 import { messages } from "./messages.ts";
 import { PLUGIN_VERSION } from "./plugin.ts";
+import { ProblemNotice } from "./problem-notice.tsx";
 
 /** What the part reads: its registration's `read` (`web.tsx`). */
 export const SETTINGS_READ = [
@@ -73,13 +74,7 @@ function Remotes({ held, manage }: Parts) {
 				? t(tsMode === "system" ? "relayViaTailscaleLocal" : "relayViaTailscaleEmbedded")
 				: t("relayViaTailcat");
 		const base =
-			link.kind === "connected"
-				? t("connected", link.port)
-				: link.kind === "unreachable"
-					? t("unreachable", link.problem)
-					: link.kind === "failed"
-						? link.problem
-						: t(link.kind);
+			link.kind === "connected" ? t("connected", link.port) : link.kind === "failed" ? t("linkDown") : t(link.kind);
 		return `${base} · ${via}`;
 	};
 	const machineNote = ({ shareMachine, machineLink, on }: RemoteRow): string => {
@@ -109,113 +104,120 @@ function Remotes({ held, manage }: Parts) {
 				const switchHere =
 					relaySwitch.kind !== "idle" && relaySwitch.remoteId === remote.id ? relaySwitch : undefined;
 				return (
-					<RowList key={remote.id}>
-						<ValueRow
-							data={{
-								"data-always-on-remote": remote.name,
-								"data-link": remote.link.kind,
-								"data-relay": remote.relay,
-							}}
-							label={remote.name}
-							description={
-								remote.serverVersion !== null && remote.serverVersion !== PLUGIN_VERSION
-									? `${standing(remote)} · ${
-											remote.serverVersion === "<0.3.0"
-												? t("remoteNeedsManualUpdate")
-												: t("remoteOutOfSync", remote.serverVersion)
-										}`
-									: standing(remote)
-							}
-							control={
-								manage === undefined ? undefined : (
-									<Stack direction="row" gap="xxSmall">
-										{remote.serverVersion !== null &&
-										remote.serverVersion !== PLUGIN_VERSION &&
-										remote.serverVersion !== "<0.3.0" ? (
-											<Button
-												hierarchy="secondary"
-												pending={action.pending}
-												onClick={() =>
-													void action.run((ctx) => manage.updateRemote({ id: remote.id }, ctx))
-												}
-											>
-												{t("updateRemote")}
-											</Button>
-										) : null}
-										{canMigrateToLocalTs ? (
-											<Button
-												hierarchy="secondary"
-												pending={action.pending}
-												onClick={() =>
-													void action.run((ctx) =>
-														manage.switchRemoteRelay({ id: remote.id, relay: "tailscale" }, ctx),
-													)
-												}
-											>
-												{t("useLocalTailscale")}
-											</Button>
-										) : null}
-										{canSwitch ? (
-											<Button
-												hierarchy="secondary"
-												pending={action.pending}
-												onClick={() =>
-													void action.run((ctx) =>
-														manage.switchRemoteRelay({ id: remote.id, relay: targetRelay }, ctx),
-													)
-												}
-											>
-												{t(targetRelay === "tailscale" ? "switchToTailscale" : "switchToTailcat")}
-											</Button>
-										) : null}
-										<Button
-											hierarchy="secondary"
-											pending={action.pending}
-											onClick={() =>
-												void action.run((ctx) => manage.setOn({ id: remote.id, on: !remote.on }, ctx))
-											}
-										>
-											{t(remote.on ? "disconnect" : "connect")}
-										</Button>
-										<ConfirmPopover
-											trigger={<Button hierarchy="secondary">{t("remove")}</Button>}
-											title={t("removeTitle", remote.name)}
-											text={t("removeText")}
-											act={t("remove")}
-											onConfirm={async (ctx) => {
-												await manage.remove({ id: remote.id }, ctx);
-											}}
-										/>
-									</Stack>
-								)
-							}
-						/>
-						{remote.relay === "tailscale" && remote.httpsUrl !== null ? (
+					<Fragment key={remote.id}>
+						<RowList>
 							<ValueRow
-								label={t("directHttps")}
+								data={{
+									"data-always-on-remote": remote.name,
+									"data-link": remote.link.kind,
+									"data-relay": remote.relay,
+								}}
+								label={remote.name}
 								description={
-									<Link href={remote.httpsUrl} rel="noopener noreferrer" target="_blank">
-										{remote.httpsUrl}
-									</Link>
+									remote.serverVersion !== null && remote.serverVersion !== PLUGIN_VERSION
+										? `${standing(remote)} · ${
+												remote.serverVersion === "<0.3.0"
+													? t("remoteNeedsManualUpdate")
+													: t("remoteOutOfSync", remote.serverVersion)
+											}`
+										: standing(remote)
 								}
-								control={<CopyButton value={remote.httpsUrl} aria-label={t("copyUrl")} />}
+								control={
+									manage === undefined ? undefined : (
+										<Stack direction="row" gap="xxSmall">
+											{remote.serverVersion !== null &&
+											remote.serverVersion !== PLUGIN_VERSION &&
+											remote.serverVersion !== "<0.3.0" ? (
+												<Button
+													hierarchy="secondary"
+													pending={action.pending}
+													onClick={() =>
+														void action.run((ctx) => manage.updateRemote({ id: remote.id }, ctx))
+													}
+												>
+													{t("updateRemote")}
+												</Button>
+											) : null}
+											{canMigrateToLocalTs ? (
+												<Button
+													hierarchy="secondary"
+													pending={action.pending}
+													onClick={() =>
+														void action.run((ctx) =>
+															manage.switchRemoteRelay({ id: remote.id, relay: "tailscale" }, ctx),
+														)
+													}
+												>
+													{t("useLocalTailscale")}
+												</Button>
+											) : null}
+											{canSwitch ? (
+												<Button
+													hierarchy="secondary"
+													pending={action.pending}
+													onClick={() =>
+														void action.run((ctx) =>
+															manage.switchRemoteRelay({ id: remote.id, relay: targetRelay }, ctx),
+														)
+													}
+												>
+													{t(targetRelay === "tailscale" ? "switchToTailscale" : "switchToTailcat")}
+												</Button>
+											) : null}
+											<Button
+												hierarchy="secondary"
+												pending={action.pending}
+												onClick={() =>
+													void action.run((ctx) => manage.setOn({ id: remote.id, on: !remote.on }, ctx))
+												}
+											>
+												{t(remote.on ? "disconnect" : "connect")}
+											</Button>
+											<ConfirmPopover
+												trigger={<Button hierarchy="secondary">{t("remove")}</Button>}
+												title={t("removeTitle", remote.name)}
+												text={t("removeText")}
+												act={t("remove")}
+												onConfirm={async (ctx) => {
+													await manage.remove({ id: remote.id }, ctx);
+												}}
+											/>
+										</Stack>
+									)
+								}
 							/>
+							{remote.relay === "tailscale" && remote.httpsUrl !== null ? (
+								<ValueRow
+									label={t("directHttps")}
+									description={
+										<Link href={remote.httpsUrl} rel="noopener noreferrer" target="_blank">
+											{remote.httpsUrl}
+										</Link>
+									}
+									control={<CopyButton value={remote.httpsUrl} aria-label={t("copyUrl")} />}
+								/>
+							) : null}
+							{switchHere === undefined ? null : (
+								<SwitchStatusRow relaySwitch={switchHere} manage={manage} held={held} />
+							)}
+							<SwitchRow
+								checked={remote.shareMachine}
+								description={machineNote(remote)}
+								disabled={action.pending}
+								label={t("shareMachine")}
+								onChange={
+									manage === undefined
+										? undefined
+										: (share) =>
+												void action.run((ctx) => manage.setShareMachine({ id: remote.id, share }, ctx))
+								}
+							/>
+						</RowList>
+						{remote.link.kind === "unreachable" || remote.link.kind === "failed" ? (
+							<ProblemNotice problem={remote.link.problem} />
 						) : null}
-						{switchHere === undefined ? null : (
-							<SwitchStatusRow relaySwitch={switchHere} manage={manage} held={held} />
-						)}
-						<SwitchRow
-							checked={remote.shareMachine}
-							description={machineNote(remote)}
-							disabled={action.pending}
-							label={t("shareMachine")}
-							onChange={
-								manage === undefined
-									? undefined
-									: (share) => void action.run((ctx) => manage.setShareMachine({ id: remote.id, share }, ctx))
-							}
-						/>
-					</RowList>
+						{switchHere?.kind === "failed" ? <ProblemNotice problem={switchHere.problem} /> : null}
+					</Fragment>
 				);
 			})}
 			<ErrorLine text={action.error} />
@@ -244,7 +246,6 @@ function SwitchStatusRow({
 		return (
 			<ValueRow
 				label={t(relaySwitch.target === "tailscale" ? "switchToTailscale" : "switchToTailcat")}
-				description={relaySwitch.problem}
 				control={cancelBtn}
 			/>
 		);
@@ -318,7 +319,7 @@ function AddRemote({ held, manage }: { readonly held: Held; readonly manage: Man
 			</SegmentedControl.Root>
 
 			{relay === "tailcat" && computer.kind === "starting" ? <RowNote>{t("notReady")}</RowNote> : null}
-			{relay === "tailcat" && computer.kind === "failed" ? <ErrorLine text={computer.problem} /> : null}
+			{relay === "tailcat" && computer.kind === "failed" ? <ProblemNotice problem={computer.problem} /> : null}
 
 			{usingLocalTs ? (
 				<RowNote>
@@ -389,7 +390,7 @@ function TailscaleGate({
 	if (tailscale.kind === "failed") {
 		return (
 			<Stack align="stretch" gap="xSmall">
-				<ErrorLine text={tailscale.problem} />
+				<ProblemNotice problem={tailscale.problem} />
 				<Stack direction="row" gap="xSmall">
 					<Button hierarchy="secondary" pending={pending} onClick={onStart}>
 						{t("tsStart")}
@@ -434,7 +435,7 @@ function TailscaleSection({ held, manage }: Parts) {
 			: tailscale.kind === "starting"
 				? t("tsStarting")
 				: tailscale.kind === "failed"
-					? tailscale.problem
+					? t("tsFailed")
 					: tailscale.kind === "needsLogin"
 						? t("tsNeedsLogin", tailscale.hostname)
 						: t("tsConnected", tailscale.dnsName ?? tailscale.hostname, tailscale.ipv4 ?? "—");
@@ -483,11 +484,7 @@ function TailscaleSection({ held, manage }: Parts) {
 				{shareRelay === "tailscale" ? (
 					<SwitchRow
 						checked={tailscaleHttps}
-						description={
-							tailscaleHttps && tailscale.kind === "running" && tailscale.httpsNote !== null
-								? tailscale.httpsNote
-								: t("tsHttpsHelp")
-						}
+						description={t("tsHttpsHelp")}
 						disabled={action.pending}
 						label={t("tsHttpsLabel")}
 						onChange={
@@ -509,6 +506,10 @@ function TailscaleSection({ held, manage }: Parts) {
 					/>
 				) : null}
 			</RowList>
+			{tailscale.kind === "failed" ? <ProblemNotice problem={tailscale.problem} /> : null}
+			{tailscale.kind === "running" && tailscale.httpsNote !== null ? (
+				<ProblemNotice problem={tailscale.httpsNote} />
+			) : null}
 			{manage !== undefined ? (
 				<>
 					<RowHeading>{t("shareRelayHeading")}</RowHeading>
@@ -574,11 +575,31 @@ function OverSsh({ held, manage, relay }: { readonly held: Held; readonly manage
 			{setup.kind === "looking" ? <RowNote end={cancel("cancel")}>{t("looking", setup.target)}</RowNote> : null}
 			{setup.kind === "unknownHost" ? (
 				<>
-					<RowNote>{t("unknownHost", setup.target)}</RowNote>
-					<CodeSnippet>{setup.fingerprints.join("\n")}</CodeSnippet>
+					{setup.match === "changed" ? (
+						<ProblemNotice
+							problem={{
+								message: messages.message(
+									"keyChanged",
+									setup.trusted.join(", "),
+									setup.fingerprints.join(", "),
+								),
+								details: "",
+							}}
+						/>
+					) : (
+						<>
+							<RowNote>{t(setup.match === "known" ? "keyKnown" : "keyNew", setup.target)}</RowNote>
+							<CodeSnippet>{setup.fingerprints.join("\n")}</CodeSnippet>
+						</>
+					)}
 					<Stack direction="row" gap="xSmall">
-						<Button pending={action.pending} onClick={() => void action.run((ctx) => manage.trustHost({}, ctx))}>
-							{t("trust")}
+						<Button
+							hierarchy={setup.match === "changed" ? "secondary" : "primary"}
+							semantic={setup.match === "changed" ? "negative" : undefined}
+							pending={action.pending}
+							onClick={() => void action.run((ctx) => manage.trustHost({}, ctx))}
+						>
+							{t(setup.match === "changed" ? "trustNew" : "trust")}
 						</Button>
 						{cancel("cancel")}
 					</Stack>
@@ -615,7 +636,7 @@ function OverSsh({ held, manage, relay }: { readonly held: Held; readonly manage
 			) : null}
 			{setup.kind === "failed" ? (
 				<>
-					<ErrorLine text={setup.problem} />
+					<ProblemNotice problem={setup.problem} />
 					{setup.lines.length === 0 ? null : <CodeSnippet>{setup.lines.join("\n")}</CodeSnippet>}
 				</>
 			) : null}

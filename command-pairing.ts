@@ -13,6 +13,7 @@ import {
 	oneOf,
 	opt,
 	type PiRoamPrincipal,
+	type Problem,
 	reportError,
 	type Static,
 	str,
@@ -23,7 +24,9 @@ import {
 } from "@earendil-works/pi-roam/v1";
 import { RelayKind } from "./contract.ts";
 import { LinksStore } from "./links-store.ts";
+import { messages } from "./messages.ts";
 import { alwaysOnPlugin } from "./plugin.ts";
+import { alwaysOnError, problemOf } from "./problems.ts";
 import { Sharing } from "./sharing.ts";
 import { TailcatClient } from "./tailcat-client.ts";
 import { reachable, TailscaleNode } from "./tailscale-node.ts";
@@ -100,7 +103,7 @@ export function serveCommandPairing(host: FacetHost<PiRoamPrincipal>): void {
 				const waiting = withAbortSignal(deadline, context);
 				await until(tailscale.node, (now) => now !== null && reachable(now), waiting);
 			} catch (error) {
-				throw deadline.aborted ? new Error("timed out waiting for Tailscale sign-in") : error;
+				throw deadline.aborted ? alwaysOnError(messages.message("signInTimedOut"), "") : error;
 			}
 		};
 		/** Lets the computer in over the relay it asked for; its pairing code. */
@@ -133,8 +136,8 @@ export function serveCommandPairing(host: FacetHost<PiRoamPrincipal>): void {
 				const context = withAbortSignal(stop.signal, await live.promise);
 				void letIn(start, context).then(
 					(code) => tell("done", code, null),
-					(error: Error) => {
-						tell("failed", null, error.message);
+					(error: unknown) => {
+						tell("failed", null, reasonOf(problemOf(error, messages.message("pairingFailed"))));
 						if (!context.abortSignal?.aborted) reportError("always-on: a pairing did not finish", error, context);
 					},
 				);
@@ -142,4 +145,10 @@ export function serveCommandPairing(host: FacetHost<PiRoamPrincipal>): void {
 			},
 		};
 	});
+}
+
+/** What `problem` says in English, with its details. */
+function reasonOf(problem: Problem): string {
+	const text = messages.render(problem.message);
+	return problem.details === "" ? text : `${text} (${problem.details})`;
 }

@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.8.1]
+
+- What failed is said in plain words with the details behind **Details**, as the Radius plugin says it, where the
+  settings showed raw errors: the remotes' links, tailcat, the Tailscale node, relay switches and setups. Failures
+  nobody waits for go to the server's log as Pi Roam's own do (`reportError`).
+- Setting a computer up over SSH goes through pi-env's own SSH connection, as Pi Roam's SSH hosts do. A computer's key is
+  trusted in a list of the plugin's own at first contact, and nothing is written to your `~/.ssh/known_hosts`; a changed
+  key is trusted only with **Trust the new key**, both fingerprints shown; computers behind a jump host in your SSH config work at first contact too.
+- A shared computer's `pi-env agent` connects to the remote Pi's own server (`Http`'s `sockets`, as the terminals
+  plugin's), through its page's port with the marks the page has, in place of a server of the plugin's own on port 82;
+  so does a browser's WebSocket to a forwarded port. **Both Pis need 0.8.1 for a shared computer**: beside a 0.8.0 one
+  the rest works and the computer shows as failed.
+- An agent a crashed Pi left is stopped as Pi Roam's SSH plugin stops its own (`stale.ts`).
+
 ## [0.8.0]
 
 - Port forwards for a remote Pi, in Pi Roam's own **Port forwards** settings and agent tools: this plugin carries the

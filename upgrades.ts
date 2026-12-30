@@ -1,40 +1,17 @@
-// The accepting side of a WebSocket upgrade, and joining two sockets as the Radius plugin joins them
-// (`remote-socket.ts`). Pi Roam gives plugins `ws`'s `WebSocket` without `ws`'s server, so an accepted upgrade is made a
-// `WebSocket` here as that server makes it (`completeUpgrade`).
+// WebSocket upgrades passed on or refused, and two sockets joined as the Radius plugin joins them (`remote-socket.ts`).
+// Accepting one is Pi Roam's own server's (`Http`'s `sockets`).
 
-import { createHash } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocket } from "@earendil-works/pi-roam/v1/server";
 
 /** The largest message a socket takes: the relay's own limit in the Radius plugin. */
-const MESSAGE_MAX_BYTES = 32 * 1024 * 1024;
-
-/** How `ws`'s server makes an accepted socket: what its types leave out. */
-type Accepting = {
-	new (
-		address: null,
-		protocols: undefined,
-		options: { readonly autoPong: boolean; readonly closeTimeout: number },
-	): WebSocket & {
-		setSocket(
-			socket: Duplex,
-			head: Buffer,
-			options: {
-				readonly allowSynchronousEvents: boolean;
-				readonly maxBufferedChunks: number;
-				readonly maxFragments: number;
-				readonly maxPayload: number;
-				readonly skipUTF8Validation: boolean;
-			},
-		): void;
-	};
-};
+export const MESSAGE_MAX_BYTES = 32 * 1024 * 1024;
 
 /** The key a client's upgrade carries (RFC 6455). */
 const KEY = /^[+/0-9A-Za-z]{22}==$/;
 
-/** Whether `request` is an upgrade `acceptUpgrade` can answer. */
+/** Whether `request` is a WebSocket's upgrade. */
 export function isUpgrade(request: IncomingMessage): boolean {
 	return (
 		request.method === "GET" &&
@@ -42,46 +19,6 @@ export function isUpgrade(request: IncomingMessage): boolean {
 		request.headers["sec-websocket-version"] === "13" &&
 		KEY.test(request.headers["sec-websocket-key"] ?? "")
 	);
-}
-
-/** The subprotocols a client offers in its upgrade. */
-export function offeredProtocols(request: IncomingMessage): string[] {
-	return (request.headers["sec-websocket-protocol"] ?? "")
-		.split(",")
-		.map((protocol) => protocol.trim())
-		.filter((protocol) => protocol !== "");
-}
-
-/** Completes the upgrade `request` (see `isUpgrade`) with `protocol` (`undefined`: none). */
-export function acceptUpgrade(
-	request: IncomingMessage,
-	socket: Duplex,
-	head: Buffer,
-	protocol: string | undefined,
-): WebSocket {
-	const accept = createHash("sha1")
-		.update(`${request.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
-		.digest("base64");
-	const lines = [
-		"HTTP/1.1 101 Switching Protocols",
-		"Upgrade: websocket",
-		"Connection: Upgrade",
-		`Sec-WebSocket-Accept: ${accept}`,
-		...(protocol === undefined ? [] : [`Sec-WebSocket-Protocol: ${protocol}`]),
-	];
-	socket.write(`${lines.join("\r\n")}\r\n\r\n`);
-	const accepted = new (WebSocket as unknown as Accepting)(null, undefined, { autoPong: true, closeTimeout: 30_000 });
-	accepted.setSocket(socket, head, {
-		allowSynchronousEvents: true,
-		// `ws`'s server's own limits.
-		maxBufferedChunks: 256 * 1024,
-		maxFragments: 16 * 1024,
-		maxPayload: MESSAGE_MAX_BYTES,
-		skipUTF8Validation: false,
-	});
-	// What goes wrong ends in `close`, which its users follow.
-	accepted.on("error", () => {});
-	return accepted;
 }
 
 /** Answers an upgrade with an HTTP error instead. */

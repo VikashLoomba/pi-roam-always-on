@@ -16,6 +16,7 @@ import {
 	oneOf,
 	opt,
 	type PiRoamPrincipal,
+	type Problem,
 	type Static,
 	str,
 	union,
@@ -24,9 +25,11 @@ import {
 import { ServerRuntime } from "@earendil-works/pi-roam/v1/server";
 import { TailscaleStatus } from "./contract.ts";
 import { LinksStore } from "./links-store.ts";
+import { messages } from "./messages.ts";
 import { log, ownName } from "./own-name.ts";
 import { tsNodeHostname } from "./pairing.ts";
 import { alwaysOnPlugin } from "./plugin.ts";
+import { alwaysOnError, problemOf } from "./problems.ts";
 import { Queue } from "./queue.ts";
 import { ownDir, setupCommand } from "./tailcat-client.ts";
 import { ensureTsHelper, INITIAL_TS_SERVE, TsNode, type TsServeStatus } from "./ts-helper.ts";
@@ -50,12 +53,12 @@ export type NodeState = Static<typeof NodeState>;
 /** Who uses the node: it runs while anyone does. */
 const User = oneOf("owner", "sharing", "remotes", "pairing");
 
-/** What the node serves to the peers let in: the Pi's page, the gate's and the gateway's sockets, and tailnet HTTPS. */
-const ServeSpec = obj({ page: int(), gate: str(), agent: str(), https: bool(), allowedPeers: arr(str()) });
+/** What the node serves to the peers let in: the Pi's page, the gate's socket, and tailnet HTTPS. */
+const ServeSpec = obj({ page: int(), gate: str(), https: bool(), allowedPeers: arr(str()) });
 
 /** This Pi's own Tailscale node. */
 export const TailscaleNode = alwaysOnPlugin.local("tailscale-node", {
-	version: 1,
+	version: 2,
 	params: {},
 	members: {
 		/** The node while it is there; `null`: none runs. */
@@ -96,9 +99,15 @@ export function permitsHttps({ magicDns, certDomains }: NodeState): boolean {
 }
 
 /** What the node's helper is doing, apart from the node's own state. */
-type Phase = { readonly kind: "off" | "starting" | "there" } | { readonly kind: "failed"; readonly problem: string };
+type Phase = { readonly kind: "off" | "starting" | "there" } | { readonly kind: "failed"; readonly problem: Problem };
 
-const HTTPS_NOT_PERMITTED = "Enable MagicDNS and HTTPS in your Tailscale admin console for direct https:// access.";
+/** The tailnet permits no HTTPS. */
+const HTTPS_NOT_PERMITTED: Problem = { message: messages.message("tsHttpsUnavailable"), details: "" };
+
+/** Why the node serves no HTTPS, by its helper's own words `note`. */
+function httpsProblem(note: string | null): Problem | null {
+	return note === null ? null : { message: messages.message("httpsFailed"), details: note };
+}
 
 /** Serves `TailscaleNode` on `host`. */
 export function serveTailscaleNode(host: FacetHost<PiRoamPrincipal>): void {
@@ -150,8 +159,9 @@ export function serveTailscaleNode(host: FacetHost<PiRoamPrincipal>): void {
 				pid.set(opened.pid ?? null);
 				phase.set({ kind: "there" });
 			} catch (error) {
-				phase.set({ kind: "failed", problem: (error as Error).message });
-				throw error;
+				const problem = problemOf(error, messages.message("nodeFailed"));
+				phase.set({ kind: "failed", problem });
+				throw alwaysOnError(problem.message, problem.details);
 			}
 		};
 		const stop = async (signOut = false) => {
@@ -203,7 +213,7 @@ export function serveTailscaleNode(host: FacetHost<PiRoamPrincipal>): void {
 						dnsName: now.dnsName,
 						ipv4: now.ipv4,
 						httpsUrl: url,
-						httpsNote: serves ? (permitsHttps(now) ? served.httpsNote : HTTPS_NOT_PERMITTED) : null,
+						httpsNote: serves ? (permitsHttps(now) ? httpsProblem(served.httpsNote) : HTTPS_NOT_PERMITTED) : null,
 						tailnet: now.tailnet,
 						nodeKey: now.nodeKey,
 						command: now.nodeKey === null ? "" : setupCommand(now.nodeKey, "tailscale"),
@@ -240,7 +250,7 @@ export function serveTailscaleNode(host: FacetHost<PiRoamPrincipal>): void {
 				return null;
 			},
 			forward: async ({ id, address, ports }) => {
-				if (node === undefined) throw new Error("this computer's Tailscale node isn't running");
+				if (node === undefined) throw alwaysOnError(messages.message("signInNode"), "");
 				await node.forward(id, address, ports);
 				return null;
 			},

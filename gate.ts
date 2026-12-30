@@ -10,13 +10,11 @@ import { hashOf, known } from "./pairing.ts";
 import { PLUGIN_VERSION } from "./plugin.ts";
 
 /**
- * The tunnel's ports: the Pi's page (80), the gate (81), and the paired computers' gateway
- * (82, `gateway.ts`). With Tailscale, port 443
- * also serves direct tailnet-only HTTPS with an automatic Let's Encrypt certificate.
+ * The tunnel's ports: the Pi's page (80), where the paired computers' agents connect too, and the gate (81). With
+ * Tailscale, port 443 also serves direct tailnet-only HTTPS with an automatic Let's Encrypt certificate.
  */
 export const PAGE_PORT = 80;
 export const GATE_PORT = 81;
-export const AGENT_PORT = 82;
 
 /**
  * A port forward as the gate gives it: its id, the port it reaches, and the key of the paired computer the port is on

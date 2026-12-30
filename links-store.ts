@@ -25,8 +25,10 @@ import {
 import { OneThing, ServerRuntime } from "@earendil-works/pi-roam/v1/server";
 import { Secrets, withSecret } from "@earendil-works/pi-roam/v1/server/secrets";
 import { AlwaysOnKind, AlwaysOnMachineId, RelayKind, TailscaleClientMode } from "./contract.ts";
+import { messages } from "./messages.ts";
 import { entryName, hashOf, type Pairing, pairingCode, pairingOf, relayOf } from "./pairing.ts";
 import { alwaysOnPlugin } from "./plugin.ts";
+import { alwaysOnError } from "./problems.ts";
 import { freePort } from "./remote.ts";
 
 const StoredRemote = obj({
@@ -170,7 +172,7 @@ export function serveLinksStore(host: FacetHost<PiRoamPrincipal>): void {
 		/** The plugin's thing, whose secrets the pairings are. */
 		const thingNow = () => {
 			const thing = one.thing.value;
-			if (thing === "") throw new Error("the plugin is still starting; try again");
+			if (thing === "") throw alwaysOnError(messages.message("stillStarting"), "");
 			return thing;
 		};
 		const keep = (pairing: Pairing, ctx: Context) =>
@@ -257,7 +259,7 @@ export function serveLinksStore(host: FacetHost<PiRoamPrincipal>): void {
 			},
 			replace: async ({ id, code, httpsUrl, tsMode }, ctx) => {
 				const before = stored.value.remotes.find((each) => each.id === id);
-				if (before === undefined) throw new Error("remote not found");
+				if (before === undefined) throw alwaysOnError(messages.message("remoteGone"), "");
 				const pairing = pairingOf(code);
 				const secret = await keep(pairing, ctx);
 				// First, so the link that starts with the new pairing already knows its way.
@@ -287,7 +289,8 @@ export function serveLinksStore(host: FacetHost<PiRoamPrincipal>): void {
 				return null;
 			},
 			setShareMachine: async ({ id, share }, ctx) => {
-				if (!stored.value.remotes.some((each) => each.id === id)) throw new Error("remote not found");
+				if (!stored.value.remotes.some((each) => each.id === id))
+					throw alwaysOnError(messages.message("remoteGone"), "");
 				await prefs.change((draft) => {
 					draft.sharedRemotes = draft.sharedRemotes.filter((each) => each !== id);
 					if (share) draft.sharedRemotes.push(id);

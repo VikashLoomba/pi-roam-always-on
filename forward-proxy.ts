@@ -4,19 +4,27 @@
 //
 // A request's body goes within the agent's credit, and the agent's credit for the response is granted as its parts are
 // written on, so neither side holds more than a window of it.
+//
+// A browser's WebSocket is accepted by Pi Roam's own server, at an address good for that one socket, as the terminals
+// plugin's page attaches (`attach.ts`): its upgrade is passed on there once the agent took the channel, and the two joined.
 
+import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { Socket } from "node:net";
+import { connect, type Socket } from "node:net";
 import type { Duplex } from "node:stream";
+import type { HttpContribution, HttpRequest, WebSocket, WebSocketHandle } from "@earendil-works/pi-roam/v1/server";
 import type { GateForward } from "./gate.ts";
 import { ChannelRefused, type Gateway, type OpenedChannel } from "./gateway.ts";
+import { alwaysOnPlugin } from "./plugin.ts";
 import type { ChannelOpen } from "./relay-protocol.ts";
-import { acceptUpgrade, isUpgrade, joinSockets, offeredProtocols, refuseUpgrade } from "./upgrades.ts";
+import { isUpgrade, joinSockets, refuseUpgrade } from "./upgrades.ts";
 
 export type ForwardProxyOptions = {
 	readonly gateway: Pick<Gateway, "openChannel" | "openSocket">;
 	/** The ports forwarded now from the computer of key `computer`. */
 	readonly ports: (computer: string) => readonly number[];
+	/** The port Pi Roam's own server listens on, once it does. */
+	readonly port: () => number | undefined;
 };
 
 /** How many bytes of a body are on their way at most, each way: the agent's own default. */
@@ -45,6 +53,16 @@ export class ForwardProxy {
 	readonly #server: Server;
 	/** Which forward each connection is for. */
 	readonly #forwards = new WeakMap<Duplex, GateForward>();
+	/** The agents' sockets whose browsers' are on their way, by the address each is taken at. */
+	readonly #waiting = new Map<string, WebSocket>();
+
+	/** Where Pi Roam's own server takes the browsers' WebSockets. */
+	readonly sockets: NonNullable<HttpContribution["sockets"]> = {
+		[alwaysOnPlugin.route("forward/:ticket")]: {
+			public: true,
+			handler: (socket, request) => this.#take(socket, request),
+		},
+	};
 
 	constructor(options: ForwardProxyOptions) {
 		this.#options = options;
@@ -156,13 +174,54 @@ export class ForwardProxy {
 				this.#opening(forward, request, "ws"),
 				left.signal,
 			);
-			// The agent offered the program the first subprotocol only.
-			joinSockets(acceptUpgrade(request, socket, head, offeredProtocols(request)[0]), channel);
+			this.#passOn(request, socket, head, channel);
 		} catch (error) {
 			refuseUpgrade(socket, error instanceof ChannelRefused && error.code === 1008 ? 403 : 502, "refused");
 		} finally {
 			socket.off("close", gone);
 		}
+	}
+
+	/** Passes the browser's upgrade `request` on to Pi Roam's own server, which joins it to the agent's `channel`. */
+	#passOn(request: IncomingMessage, socket: Duplex, head: Buffer, channel: WebSocket): void {
+		const ticket = randomBytes(32).toString("base64url");
+		const port = this.#options.port();
+		if (port === undefined) throw new Error("this Pi doesn't listen yet");
+		this.#waiting.set(ticket, channel);
+		// Whose page it is was judged already, by the agent: only what the handshake needs goes on.
+		const handshake: string[] = [];
+		for (let at = 0; at + 1 < request.rawHeaders.length; at += 2)
+			if (/^sec-websocket-/i.test(request.rawHeaders[at] ?? ""))
+				handshake.push(`${request.rawHeaders[at]}: ${request.rawHeaders[at + 1]}`);
+		const lines = [
+			`GET ${alwaysOnPlugin.route(`forward/${ticket}`)} HTTP/1.1`,
+			`Host: 127.0.0.1:${port}`,
+			"Upgrade: websocket",
+			"Connection: Upgrade",
+			...handshake,
+		];
+		const onward = connect(port, "127.0.0.1", () => {
+			onward.write(`${lines.join("\r\n")}\r\n\r\n`);
+			onward.write(head);
+			onward.pipe(socket);
+			socket.pipe(onward);
+		});
+		onward.on("error", () => socket.destroy());
+		onward.once("close", () => {
+			// Never taken there: the agent's end goes too.
+			if (this.#waiting.delete(ticket)) channel.close(1001);
+			socket.destroy();
+		});
+		socket.once("close", () => onward.destroy());
+	}
+
+	/** Joins a browser's WebSocket, accepted by Pi Roam's server, to the agent's its address is for. */
+	#take(socket: WebSocketHandle, request: HttpRequest): void {
+		const { ticket = "" } = request.params;
+		const channel = this.#waiting.get(ticket);
+		this.#waiting.delete(ticket);
+		if (channel === undefined) socket.close(1008, "gone");
+		else joinSockets(socket, channel);
 	}
 
 	/** What opens `request`'s channel of `forward`. */

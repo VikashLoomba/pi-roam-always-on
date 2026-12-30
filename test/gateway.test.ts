@@ -1,227 +1,195 @@
-// This Pi's gateway with a real `pi-env agent` enrolled at it, as pi-env's own tests run one against their fake gateway:
-// who may enroll and what revoking ends, Pi Roam's contract for a machine's connector over it, and the agent's port
-// forwards, a request and a WebSocket each through the forward proxy.
+// A paired computer's real `pi-env agent` at a whole Pi's gateway, through the computer's own end of the page as its desktop
+// app has it: who may enroll, what a restart and a revoke do, Pi Roam's contract for a machine's connector over it, and
+// the agent's port forwards opened from another computer, a request and a WebSocket each.
 
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
-import { createServer as createHttpServer, type Server as HttpServer, request } from "node:http";
-import { type AddressInfo, createServer } from "node:net";
-import { tmpdir } from "node:os";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { after, before, describe, it, type TestContext } from "node:test";
-import { BACKGROUND_CONTEXT } from "@earendil-works/pi-roam/v1";
-import { Connection, piEnvDaemons, WebSocket } from "@earendil-works/pi-roam/v1/server";
-import { ids, machineConnectorCases } from "@earendil-works/pi-roam/v1/testing";
-import { openChannel } from "../channel.ts";
-import { alwaysOnConnector } from "../connector.ts";
-import { AlwaysOnMachine, type MachineLinkState } from "../contract.ts";
-import { ForwardProxy } from "../forward-proxy.ts";
-import { Gateway, type GatewayHost } from "../gateway.ts";
-import { MachineAgent } from "../machine-agent.ts";
-import { hashOf } from "../pairing.ts";
-import { Relay } from "../relay.ts";
-import { acceptUpgrade } from "../upgrades.ts";
+import { BACKGROUND_CONTEXT, type Context, until, withAbortSignal } from "@earendil-works/pi-roam/v1";
+import { Machines } from "@earendil-works/pi-roam/v1/environments";
+import { OneThing, WebSocket } from "@earendil-works/pi-roam/v1/server";
+import { MachineHosts } from "@earendil-works/pi-roam/v1/server/environments";
+import { ForwardCarriers } from "@earendil-works/pi-roam/v1/server/ports";
+import { machineConnectorCases, thingsStore, within } from "@earendil-works/pi-roam/v1/testing";
+import { WebSocketServer } from "ws";
+import { AlwaysOnKind, AlwaysOnMachine, type AlwaysOnMachineId } from "../contract.ts";
+import { openForwardPort } from "../forward-port.ts";
+import { freePort } from "../remote.ts";
+import { agentAt, endOf, openPairedPi, type PairedPi } from "./paired-pi.ts";
 
-const KEY_A = `nodekey:${"a".repeat(64)}`;
-const KEY_B = `nodekey:${"b".repeat(64)}`;
-const TOKEN_A = "a".repeat(43);
-const TOKEN_B = "b".repeat(43);
+const keyOf = (digit: string) => `nodekey:${digit.repeat(64)}`;
 
-/** A gateway letting in the computers of `clients`, and `until`, once its connected computers pass `done`. */
-async function gatewayFor(clients: readonly { readonly key: string; readonly hash: string }[]) {
-	let hosts: readonly GatewayHost[] = [];
-	const waiting = new Set<() => void>();
-	const gateway = await Gateway.open({
-		listen: { host: "127.0.0.1", port: 0 },
-		connected: (now) => {
-			hosts = now;
-			for (const look of [...waiting]) look();
-		},
-	});
-	gateway.setClients(clients);
-	const until = (done: (now: readonly GatewayHost[]) => boolean) =>
-		new Promise<readonly GatewayHost[]>((resolve) => {
-			const look = () => {
-				if (!done(hosts)) return;
-				waiting.delete(look);
-				resolve(hosts);
-			};
-			waiting.add(look);
-			look();
-		});
-	return { gateway, until };
+/** The machine named `name` once the Pi has it. */
+async function machineOf(pi: PairedPi, name: string, ctx: Context): Promise<AlwaysOnMachineId> {
+	const { pi: workspace } = await thingsStore(pi.server.host, ctx);
+	let found: string | undefined;
+	await (await pi.server.client(pi.me, ctx)).root(async (cctx) => {
+		const machines = await cctx.get(Machines, { workspace });
+		const at = (rows: readonly { readonly name: string; readonly machine: string }[]) =>
+			rows.find((each) => each.name === name)?.machine;
+		found = at((await until(machines.machines, ({ rows }) => at(rows) !== undefined, within(name, cctx))).rows);
+	}, ctx);
+	return found as AlwaysOnMachineId;
 }
 
-/** The agent of a computer of `token`, its folder gone after `t`; what it said of its connection goes to `changed`. */
-async function agentOf(
-	t: Pick<TestContext, "after">,
-	gateway: Gateway,
-	token: string,
-	changed: (state: MachineLinkState) => void = () => {},
-): Promise<MachineAgent> {
-	const state = await mkdtemp(join(tmpdir(), "aop-agent-"));
-	const daemon = piEnvDaemons().local;
-	assert.ok(daemon !== undefined, "this computer's pi-env is required");
-	const agent = new MachineAgent({
-		gateway: gateway.address(),
-		token,
-		name: "Laptop",
-		daemon,
-		state,
-		log: () => {},
-		changed,
-	});
-	t.after(async () => {
-		await agent.close();
-		await rm(state, { recursive: true, force: true });
-	});
-	return agent;
+/** Waits until the computers connected as machines are `names`. */
+async function connected(pi: PairedPi, names: readonly string[], ctx: Context): Promise<void> {
+	const { pi: workspace } = await thingsStore(pi.server.host, ctx);
+	const thing = await pi.server.host.root(
+		async (sctx) => (await sctx.get(OneThing, { kind: AlwaysOnKind.name })).thing.value,
+		ctx,
+	);
+	await (await pi.server.client(pi.me, ctx)).root(async (cctx) => {
+		const alwaysOn = await cctx.get(AlwaysOnKind.contract, { workspace, thing: thing as never });
+		await until(
+			alwaysOn.clients!,
+			(rows) => rows.filter(({ online }) => online).length === names.length,
+			within(`connected: ${names.join(", ")}`, cctx),
+		);
+	}, ctx);
 }
 
 describe("the gateway", () => {
-	it("takes a computer's own token only, and lets go of a computer let in no longer", async (t) => {
-		const { gateway, until } = await gatewayFor([{ key: KEY_A, hash: hashOf(TOKEN_A) }]);
-		t.after(() => gateway.close());
+	let pi: PairedPi;
+	before(async () => {
+		pi = await openPairedPi();
+	});
+	after(() => pi?.close());
 
+	it("takes a computer's own token only", async (t) => {
+		const ctx = withAbortSignal(t.signal, BACKGROUND_CONTEXT);
+		const token = await pi.pair(keyOf("1"), t.signal);
+		const end = await endOf(() => pi.server.port, token);
+		t.after(() => end.close());
 		const refused = Promise.withResolvers<void>();
-		await agentOf(t, gateway, TOKEN_B, (state) => {
+		const other = await agentAt(end.gateway, "b".repeat(43), "Imposter", (state) => {
 			if (state === "failed") refused.resolve();
 		});
+		t.after(() => other.close());
 		await refused.promise;
-		assert.equal(gateway.isOnline(KEY_B), false);
-
-		await agentOf(t, gateway, TOKEN_A);
-		assert.deepEqual(await until((now) => now.length === 1), [{ key: KEY_A, name: "Laptop" }]);
-		gateway.setClients([]);
-		assert.deepEqual(await until((now) => now.length === 0), []);
+		await connected(pi, [], ctx);
 	});
 
-	it("tells an agent to try later while it doesn't know yet who is let in", async (t) => {
-		const gateway = await Gateway.open({ listen: { host: "127.0.0.1", port: 0 }, connected: () => {} });
-		t.after(() => gateway.close());
-		const at = gateway.address() as { readonly host: string; readonly port: number };
-		const asked = () =>
-			fetch(`http://${at.host}:${at.port}/v1/oauth/token`, {
-				method: "POST",
-				body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: "any" }),
-			});
-		assert.equal((await asked()).status, 503);
-		gateway.setClients([]);
-		assert.equal((await asked()).status, 400);
+	it("lets a computer's agent back at once after the Pi restarts", async (t) => {
+		const ctx = withAbortSignal(t.signal, BACKGROUND_CONTEXT);
+		const token = await pi.pair(keyOf("2"), t.signal);
+		const end = await endOf(() => pi.server.port, token);
+		t.after(() => end.close());
+		const agent = await agentAt(end.gateway, token, "Laptop");
+		t.after(() => agent.close());
+		await connected(pi, ["Laptop"], ctx);
+		await pi.restart(ctx);
+		// One told it was removed would wait five minutes before it tried again.
+		await connected(pi, ["Laptop"], withAbortSignal(AbortSignal.timeout(20_000), ctx));
 	});
 });
 
 machineConnectorCases("vikash.always-on", async (t) => {
-	const { gateway, until } = await gatewayFor([{ key: KEY_A, hash: hashOf(TOKEN_A) }]);
-	t.after(() => gateway.close());
-	await agentOf(t, gateway, TOKEN_A);
-	await until((now) => now.length === 1);
-	const relay = await Relay.start(`gateway-test-${process.pid}`, (_ticketed, token, events) =>
-		openChannel(gateway, KEY_A, token, events, BACKGROUND_CONTEXT),
-	);
-	t.after(() => relay.end());
-	return {
-		connector: alwaysOnConnector(
-			{ target: async ({ machine }) => relay.issue({ key: "server", machine }) },
-			new WeakMap(),
-		),
-		machine: ids.thing("m1", AlwaysOnMachine),
-	};
+	const pi = await openPairedPi();
+	t.after(() => pi.close());
+	const ctx = withAbortSignal((t as TestContext).signal, BACKGROUND_CONTEXT);
+	const token = await pi.pair(keyOf("3"), (t as TestContext).signal);
+	const end = await endOf(() => pi.server.port, token);
+	t.after(() => end.close());
+	const agent = await agentAt(end.gateway, token, "Laptop");
+	t.after(() => agent.close());
+	const machine = await machineOf(pi, "Laptop", ctx);
+	const connector = (await pi.server.host.registry(MachineHosts, ctx)).value.get(AlwaysOnMachine.name);
+	assert.ok(connector !== undefined);
+	return { connector, machine };
 });
 
 describe("a paired computer's port forward", () => {
+	let pi: PairedPi;
 	const ends: (() => unknown)[] = [];
-	/** The program on the computer: it answers each request with what it got, and each WebSocket message with itself. */
-	let program: HttpServer;
+	/** The program on the computer: it answers a request, and each WebSocket message, with what it got. */
+	let program: Server;
 	let port: number;
-	/** Where the forward is opened from: as the gate hands its connections on. */
+	/** Where another computer opens the forward. */
 	let here: number;
 
 	before(async () => {
-		const t = { after: (end: () => unknown) => void ends.unshift(end) } as Pick<TestContext, "after">;
-		const { gateway, until } = await gatewayFor([{ key: KEY_A, hash: hashOf(TOKEN_A) }]);
-		t.after(() => gateway.close());
-		await agentOf(t, gateway, TOKEN_A);
-		await until((now) => now.length === 1);
+		pi = await openPairedPi();
+		const ctx = withAbortSignal(AbortSignal.timeout(30_000), BACKGROUND_CONTEXT);
+		const token = await pi.pair(keyOf("4"), ctx.abortSignal!);
+		const other = await pi.pair(keyOf("5"), ctx.abortSignal!);
+		const end = await endOf(() => pi.server.port, token);
+		ends.unshift(() => end.close());
+		const agent = await agentAt(end.gateway, token, "Laptop");
+		ends.unshift(() => agent.close());
 
-		program = createHttpServer((asked, response) => {
-			const parts: Buffer[] = [];
-			asked.on("data", (part: Buffer) => parts.push(part));
+		program = createServer((asked, response) => {
+			let size = 0;
+			asked.on("data", (part: Buffer) => {
+				size += part.length;
+			});
 			asked.on("end", () => {
 				response.setHeader("set-cookie", ["a=1", "b=2"]);
-				response.end(`${asked.method} ${asked.url} ${asked.headers.host} ${Buffer.concat(parts).length}`);
+				response.end(`${asked.method} ${asked.url} ${asked.headers.host} ${size}`);
 			});
 		});
-		program.on("upgrade", (asked, socket, head) => {
-			const accepted = acceptUpgrade(asked, socket, head, undefined);
-			accepted.on("message", (data: Buffer, binary: boolean) => accepted.send(data, { binary }));
-		});
+		const sockets = new WebSocketServer({ server: program });
+		sockets.on("connection", (socket, asked) =>
+			socket.on("message", (data: Buffer, binary: boolean) =>
+				socket.send(binary ? data : `${socket.protocol} ${asked.headers.origin} ${data}`),
+			),
+		);
 		await new Promise<void>((resolve) => program.listen(0, "127.0.0.1", resolve));
-		t.after(() => {
+		ends.unshift(() => {
 			program.closeAllConnections();
 			program.close();
 		});
 		port = (program.address() as AddressInfo).port;
 
-		const connection = new Connection({
-			transport: (token, events) => openChannel(gateway, KEY_A, token, events, BACKGROUND_CONTEXT),
-		});
-		const { json } = await connection.request("forwardSet", { port });
-		connection.close();
-		const { id } = (json as { readonly forward: { readonly id: string } }).forward;
-		const proxy = new ForwardProxy({ gateway, ports: () => [port] });
-		const gate = createServer((client) =>
-			proxy.serve(client, { forward: id, port, computer: KEY_A }, Buffer.alloc(0)),
-		);
-		await new Promise<void>((resolve) => gate.listen(0, "127.0.0.1", resolve));
-		t.after(() => gate.close());
-		here = (gate.address() as AddressInfo).port;
+		const machine = await machineOf(pi, "Laptop", ctx);
+		const carrier = (await pi.server.host.registry(ForwardCarriers, ctx)).value.get(AlwaysOnMachine.name)!.value;
+		const { forward } = await carrier.open(machine, { port, opened: { kind: "person", person: pi.me.person } }, ctx);
+		here = await freePort(0);
+		const gate = { path: join(pi.server.dataDir, "always-on", "gate.sock") };
+		const listener = await openForwardPort({ gate, token: other, forward, port: here });
+		ends.unshift(() => listener.close());
 	});
 	after(async () => {
 		for (const end of ends) await end();
+		await pi?.close();
 	});
 
 	it("carries a request and its answer, a body larger than the window too", async () => {
 		const body = Buffer.alloc(1024 * 1024, 7);
-		const answer = await new Promise<{ status: number; cookies: string[]; text: string }>((resolve, reject) => {
-			const asked = request(
-				{ host: "127.0.0.1", port: here, path: "/x?y=1", method: "POST", agent: false },
-				(got) => {
-					let text = "";
-					got.setEncoding("utf8").on("data", (part: string) => {
-						text += part;
-					});
-					got.on("end", () =>
-						resolve({ status: got.statusCode ?? 0, cookies: got.headers["set-cookie"] ?? [], text }),
-					);
-				},
-			);
-			asked.on("error", reject);
-			asked.end(body);
-		});
-		assert.deepEqual(answer, {
-			status: 200,
-			cookies: ["a=1", "b=2"],
-			text: `POST /x?y=1 localhost:${port} ${body.length}`,
-		});
+		const answer = await fetch(`http://127.0.0.1:${here}/x?y=1`, { method: "POST", body });
+		assert.equal(answer.status, 200);
+		assert.deepEqual(answer.headers.getSetCookie(), ["a=1", "b=2"]);
+		assert.equal(await answer.text(), `POST /x?y=1 localhost:${port} ${body.length}`);
 	});
 
-	it("carries a WebSocket of the forward's own page, and refuses another page's", async () => {
-		const own = new WebSocket(`ws://127.0.0.1:${here}/socket`, { origin: `http://localhost:${port}` });
-		await new Promise((resolve, reject) => own.once("open", resolve).once("error", reject));
-		const echoed = new Promise<string>((resolve) => own.once("message", (data: Buffer) => resolve(String(data))));
-		own.send("hello");
-		assert.equal(await echoed, "hello");
-		own.close();
+	it("carries a WebSocket of the forward's own page, its subprotocol and large messages too", async (t) => {
+		const origin = `http://localhost:${port}`;
+		const socket = new WebSocket(`ws://127.0.0.1:${here}/hmr`, "vite-hmr", { origin });
+		t.after(() => socket.close());
+		await new Promise((resolve, reject) => socket.once("open", resolve).once("error", reject));
+		const answered = (message: string | Buffer) =>
+			new Promise<Buffer>((resolve) => {
+				socket.once("message", (data: Buffer) => resolve(data));
+				socket.send(message);
+			});
+		assert.equal(String(await answered("hello")), `vite-hmr ${origin} hello`);
+		const large = Buffer.alloc(8 * 1024 * 1024, 5);
+		assert.ok(large.equals(await answered(large)));
+	});
 
-		const other = new WebSocket(`ws://127.0.0.1:${here}/socket`, { origin: "http://elsewhere.example" });
+	it("refuses another page's WebSocket, and an address nobody was given", async () => {
+		const other = new WebSocket(`ws://127.0.0.1:${here}/hmr`, { origin: "http://elsewhere.example" });
+		other.on("error", () => {});
 		const status = await new Promise((resolve) =>
 			other.once("unexpected-response", (_asked: unknown, got: { readonly statusCode?: number }) =>
 				resolve(got.statusCode),
 			),
 		);
 		assert.equal(status, 403);
-		other.on("error", () => {});
 		other.terminate();
+		const guessed = new WebSocket(`ws://127.0.0.1:${pi.server.port}/x/vikash.always-on/forward/guess`);
+		assert.equal(await new Promise((resolve) => guessed.once("close", resolve)), 1008);
 	});
 });

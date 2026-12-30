@@ -2,6 +2,8 @@
 
 import { createHash, timingSafeEqual } from "node:crypto";
 import { fields } from "./lines.ts";
+import { messages } from "./messages.ts";
+import { alwaysOnError } from "./problems.ts";
 
 export type RelayKind = "tailcat" | "tailscale";
 
@@ -42,27 +44,27 @@ export function pairingCode(pairing: Pairing): string {
 /** The pairing in `text`: a code, also with the setup script's `pairing-code` before it or broken over lines. */
 export function pairingOf(text: string): Pairing {
 	const code = text.replace(/\s+/g, "").replace(/^pairing-code/, "");
-	if (!code.startsWith(PREFIX)) throw new Error("not a pairing code");
+	if (!code.startsWith(PREFIX)) throw badCode("not a pairing code");
 	let read: unknown;
 	try {
 		read = JSON.parse(Buffer.from(code.slice(PREFIX.length), "base64url").toString("utf8"));
 	} catch {
-		throw new Error("the pairing code is cut short");
+		throw badCode("the pairing code is cut short");
 	}
 	const { relay: rawRelay, address, dnsName: rawDns, token, port, name } = fields(read);
 	if (rawRelay !== undefined && rawRelay !== "tailcat" && rawRelay !== "tailscale") {
-		throw new Error("the pairing code has an unknown relay");
+		throw badCode("the pairing code has an unknown relay");
 	}
 	const relay: RelayKind = rawRelay === "tailscale" ? "tailscale" : "tailcat";
 	if (typeof address !== "string" || !validAddress(relay, address)) {
-		throw new Error("the pairing code has no address");
+		throw badCode("the pairing code has no address");
 	}
-	if (typeof token !== "string" || !/^[\w-]{40,100}$/.test(token)) throw new Error("the pairing code has no token");
+	if (typeof token !== "string" || !/^[\w-]{40,100}$/.test(token)) throw badCode("the pairing code has no token");
 	if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535)
-		throw new Error("the pairing code has no port");
+		throw badCode("the pairing code has no port");
 	const dnsName = typeof rawDns === "string" && rawDns !== "" ? rawDns.replace(/\.$/, "") : undefined;
 	if (dnsName !== undefined && !/^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$/.test(dnsName)) {
-		throw new Error("the pairing code has an invalid hostname");
+		throw badCode("the pairing code has an invalid hostname");
 	}
 	return {
 		...(relay === "tailscale" ? { relay } : {}),
@@ -72,6 +74,11 @@ export function pairingOf(text: string): Pairing {
 		port,
 		name: typeof name === "string" ? name.slice(0, 100) : "",
 	};
+}
+
+/** The refusal of a pairing code, with what is wrong with it. */
+function badCode(details: string): Error {
+	return alwaysOnError(messages.message("badCode"), details);
 }
 
 function validAddress(relay: RelayKind, address: string): boolean {
