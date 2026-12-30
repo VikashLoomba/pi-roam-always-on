@@ -1,10 +1,10 @@
 // First-class SSH provisioning in TypeScript: uses this computer's own SSH setup (keys, agent, config) in BatchMode,
 // never asking for a password. Inspects remote Pis with structured parsing in TypeScript and runs focused, typed steps
-// (install Pi Roam if missing, reuse or start a Pi, install/upgrade the plugin only when needed, pair directly via
-// `pair-request.json`, and configure start-at-boot only for newly started Pis).
+// (install Pi Roam if missing, reuse or start a Pi, install/upgrade the plugin only when needed, let this computer in
+// with the plugin's commands (`commands.ts`), and configure start-at-boot only for newly started Pis).
 
 import { execFile, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { appendFile, mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -65,6 +65,62 @@ const ROAM_PATH_PREAMBLE = [
 	"  fi",
 	'  if [ -n "$_b" ] && [ -x "$_b/pi-roam" ]; then PATH="$_b:$PATH"; export PATH; fi',
 	"fi",
+].join("\n");
+
+/**
+ * Puts Node, which every Pi Roam comes with, in `$node`: beside `pi-roam`, or in the build its installer's link names.
+ */
+const FIND_NODE = [
+	"node=$(command -v node || true)",
+	'[ -n "$node" ] || node="$(dirname "$(dirname "$(readlink -f "$(command -v pi-roam)")")")/node/bin/node"',
+].join("\n");
+
+/**
+ * Runs the plugin's command named first, with the JSON after it, over `server.sock` in the working folder (a Pi's data
+ * directory; its whole path may be too long for a socket), as `pi-roam` runs its own. `setup.sh` has the same.
+ */
+const ASK = [
+	"const ask = (name, args) => new Promise((resolve, reject) => {",
+	'	const socket = require("node:net").connect("server.sock");',
+	'	let text = "";',
+	'	socket.setTimeout(30000, () => socket.destroy(new Error("the Pi there did not answer")));',
+	'	socket.on("connect", () => socket.write(JSON.stringify({ kind: "command", name, args }) + "\\n"));',
+	'	socket.on("data", (data) => { text += data; });',
+	'	socket.on("error", reject);',
+	'	socket.on("close", () => {',
+	"		let said = {};",
+	"		try { said = JSON.parse(text); } catch {}",
+	'		if (said.kind === "answer") resolve(said.value);',
+	'		else if (said.kind === "unknown") reject(new Error("the always-on plugin there is too old: update it"));',
+	'		else reject(new Error(said.error || "the Pi there did not answer"));',
+	"	});",
+	"});",
+].join("\n");
+
+/** Prints the answer of `always-on-status`. */
+const STATUS_PROGRAM = `${ASK}\nask("always-on-status", {}).then((said) => console.log(JSON.stringify(said)), () => {});`;
+
+/** Pairs as its argument says and follows the pairing by its id, as `pi-roam login` does its sign-in; prints its code. */
+const PAIR_PROGRAM = [
+	ASK,
+	"(async () => {",
+	"	const start = JSON.parse(process.argv[1]);",
+	"	const until = Date.now() + Number(process.argv[2]) * 1000;",
+	'	let said = await ask("always-on-pair", start);',
+	"	for (let shown; ; ) {",
+	"		const { attempt } = said;",
+	'		if (attempt?.id !== start.attempt) throw new Error("another pairing took this one\'s place, or the Pi there restarted");',
+	"		if (attempt.authUrl && attempt.authUrl !== shown) {",
+	"			shown = attempt.authUrl;",
+	'			console.error("AUTH " + shown);',
+	"		}",
+	'		if (attempt.outcome === "done") return console.log(attempt.code);',
+	'		if (attempt.outcome === "failed") throw new Error("the remote plugin refused: " + attempt.reason);',
+	'		if (Date.now() > until) throw new Error("the remote plugin didn\'t answer in time");',
+	"		await new Promise((resolve) => setTimeout(resolve, 1000));",
+	'		said = await ask("always-on-status", { attempt: start.attempt });',
+	"	}",
+	"})().catch((error) => { console.error(error.message); process.exit(1); });",
 ].join("\n");
 
 type SshRunOptions = {
@@ -136,7 +192,7 @@ function runSsh(target: Target, script: string, options: SshRunOptions): Promise
 	});
 }
 
-/** Inspects `target` over SSH in one roundtrip: Pi Roam presence, Pis, installed plugin version, and `status.json`. */
+/** Inspects `target` over SSH in one roundtrip: Pi Roam presence, Pis, and each plugin's version and status. */
 export async function inspectRemote(
 	target: Target,
 	signal: AbortSignal,
@@ -149,6 +205,7 @@ export async function inspectRemote(
 		"  exit 0",
 		"fi",
 		"echo 'ROAM installed'",
+		FIND_NODE,
 		"pi-roam list </dev/null 2>/dev/null | awk '$1 ~ /^[a-z0-9][a-z0-9-]*$/ && NF >= 3 { print $1, $2, ($3 ~ /^[0-9]+$/ ? $3 : \"-\") }' | while read -r n st p; do",
 		'  printf \'PI %s %s %s\\n\' "$n" "$st" "$p"',
 		'  if [ "$st" = running ]; then',
@@ -158,9 +215,9 @@ export async function inspectRemote(
 		'      [ -n "$ver" ] || ver=unknown',
 		'      printf \'PLUGIN %s %s\\n\' "$n" "$ver"',
 		"      d=$(pi-roam paths --pi \"$n\" </dev/null 2>/dev/null | sed -n 's/^data  *//p')",
-		'      if [ -n "$d" ] && [ -f "$d/always-on/status.json" ]; then',
-		"        raw=$(tr -d '\\r\\n' < \"$d/always-on/status.json\" 2>/dev/null || true)",
-		'        [ -n "$raw" ] && printf \'STATUS %s %s\\n\' "$n" "$raw"',
+		`      raw=$(cd "$d" && "$node" -e ${quoted(STATUS_PROGRAM)} </dev/null 2>/dev/null || true)`,
+		'      if [ -n "$raw" ]; then',
+		'        printf \'STATUS %s %s\\n\' "$n" "$raw"',
 		'      elif [ -n "$d" ] && [ -f "$d/always-on/tsnet/tailscaled.state" ]; then',
 		"        printf 'TSSTATE %s 1\\n' \"$n\"",
 		"      fi",
@@ -172,7 +229,7 @@ export async function inspectRemote(
 	return parseRemoteInspection(stdout);
 }
 
-/** Parses `inspectRemote`'s structured stdout (including real JSON parsing of `status.json`) in TypeScript. */
+/** Parses `inspectRemote`'s structured stdout, each status as the JSON its command answered. */
 export function parseRemoteInspection(stdout: string): RemoteInspection {
 	const installed = /^ROAM installed$/m.test(stdout);
 	const pluginByPi = new Map<string, string>();
@@ -195,7 +252,7 @@ export function parseRemoteInspection(stdout: string): RemoteInspection {
 			try {
 				statusByPi.set(statusMatch[1], fields(JSON.parse(statusMatch[2])));
 			} catch {
-				// Ignore malformed status file.
+				// No status: an answer cut short.
 			}
 		}
 	}
@@ -226,15 +283,11 @@ export function parseRemoteInspection(stdout: string): RemoteInspection {
 	return { installed, pis };
 }
 
-/** Whether an installed remote plugin at `version` must be updated before pairing over `relay`. */
-export function needsPluginUpdateForRelay(version: string | undefined, relay: RelayKind): boolean {
+/** Whether an installed remote plugin at `version` has no command to let a computer in with: older than 0.8.0. */
+export function needsPluginUpdate(version: string | undefined): boolean {
 	if (version === undefined) return false;
-	if (relay !== "tailscale") return false;
 	const match = /^(\d+)\.(\d+)\./.exec(version);
-	if (match === null) return true;
-	const major = Number(match[1]);
-	const minor = Number(match[2]);
-	return major === 0 && minor < 4;
+	return match === null || (Number(match[1]) === 0 && Number(match[2]) < 8);
 }
 
 /**
@@ -295,7 +348,7 @@ export async function provisionRemote(options: ProvisionOptions): Promise<Pairin
 		startedByUs = true;
 	}
 
-	// 3. Ensure `vikash.always-on` is installed and supports `relay`; avoid reloading an already-compatible plugin.
+	// 3. Ensure `vikash.always-on` is installed and can let this computer in; avoid reloading one that can.
 	const pluginVersion = existingPi?.pluginVersion;
 	if (pluginVersion === undefined) {
 		const installPluginScript = [
@@ -310,8 +363,8 @@ export async function provisionRemote(options: ProvisionOptions): Promise<Pairin
 		].join("\n");
 		onLine(`installing the plugin from ${source}`);
 		await runSsh(target, installPluginScript, { onStderr: onLine, signal, timeoutMs: 5 * 60_000 });
-	} else if (needsPluginUpdateForRelay(pluginVersion, relay)) {
-		onLine(`updating the always-on plugin (${pluginVersion}) for Tailscale support`);
+	} else if (needsPluginUpdate(pluginVersion)) {
+		onLine(`updating the always-on plugin (${pluginVersion})`);
 		const updateScript = [
 			ROAM_PATH_PREAMBLE,
 			`pi-roam plugin update ${quoted(source)} --pi ${quoted(piName)} </dev/null >&2`,
@@ -321,10 +374,9 @@ export async function provisionRemote(options: ProvisionOptions): Promise<Pairin
 		onLine(`using the running always-on plugin (${pluginVersion})`);
 	}
 
-	// 4. Write `pair-request.json` cleanly via stdin (TypeScript-serialized JSON) and stream auth URL / pairing answer.
-	const reqId = `ssh-${randomBytes(8).toString("hex")}`;
-	const requestPayload = JSON.stringify({
-		id: reqId,
+	// 4. Let this computer in with the plugin's command there, streaming the sign-in address it may wait for.
+	const start = JSON.stringify({
+		attempt: randomUUID(),
 		relay,
 		key: clientKey,
 		name: safeLabel,
@@ -342,35 +394,12 @@ export async function provisionRemote(options: ProvisionOptions): Promise<Pairin
 		ROAM_PATH_PREAMBLE,
 		`data=$(pi-roam paths --pi ${quoted(piName)} </dev/null | sed -n 's/^data  *//p')`,
 		'[ -n "$data" ] || { echo "the Pi\'s data folder isn\'t known" >&2; exit 1; }',
-		'dir="$data/always-on"',
-		"umask 077",
-		'mkdir -p "$dir"',
-		'cat >"$dir/pair-request.new"',
-		'mv "$dir/pair-request.new" "$dir/pair-request.json"',
-		"tries=0; shown=''",
-		`while [ ! -f "$dir/pair-answer-${reqId}" ]; do`,
-		`  if [ -f "$dir/pair-auth-${reqId}" ]; then`,
-		`    u=$(cat "$dir/pair-auth-${reqId}" 2>/dev/null || true)`,
-		'    if [ -n "$u" ] && [ "$u" != "$shown" ]; then',
-		"      shown=$u",
-		"      printf 'AUTH %s\\n' \"$u\" >&2",
-		"    fi",
-		"  fi",
-		"  tries=$((tries + 1))",
-		`  if [ "$tries" -ge ${limitSec} ]; then`,
-		`    rm -f "$dir/pair-request.json" "$dir/pair-auth-${reqId}"`,
-		'    echo "the remote plugin didn\'t answer in time" >&2',
-		"    exit 1",
-		"  fi",
-		"  sleep 1",
-		"done",
-		`cat "$dir/pair-answer-${reqId}"`,
-		`rm -f "$dir/pair-answer-${reqId}" "$dir/pair-auth-${reqId}"`,
+		FIND_NODE,
+		`cd "$data" && "$node" -e ${quoted(PAIR_PROGRAM)} ${quoted(start)} ${limitSec}`,
 	].join("\n");
 
-	const answerRaw = (
+	const code = (
 		await runSsh(target, pairScript, {
-			stdin: `${requestPayload}\n`,
 			onStderr: (line) => {
 				const authMatch = /^AUTH (https:\/\/\S+)$/.exec(line);
 				if (authMatch?.[1] !== undefined) onAuthUrl(authMatch[1]);
@@ -381,10 +410,7 @@ export async function provisionRemote(options: ProvisionOptions): Promise<Pairin
 		})
 	).trim();
 
-	if (!answerRaw.startsWith("ok ")) {
-		throw new Error(`the remote plugin refused: ${answerRaw.replace(/^error /, "") || "no answer"}`);
-	}
-	const pairing = pairingOf(answerRaw.slice(3));
+	const pairing = pairingOf(code);
 
 	// 5. Best-effort start-at-boot ONLY when setup started a new Pi (a Pi already running keeps its startup).
 	if (startedByUs) {

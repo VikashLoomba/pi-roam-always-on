@@ -1,0 +1,129 @@
+// This device's port forwards (`DeviceForwardsStore`): one row per forwarded port of the machine Pi Roam runs on, as the
+// Radius plugin keeps its own (`device-forwards.ts`). None is public: a forward opens on the paired computers only. One
+// forward per port: opening a forwarded port again changes the name given and keeps the rest. At most `MAX_FORWARDS`.
+// Server code of this plugin only; it checks no caller: the carrier (`device-carrier.ts`) decides who opens.
+
+import { randomInt } from "node:crypto";
+import {
+	eq,
+	type FacetHost,
+	int,
+	invalid,
+	json,
+	method,
+	nul,
+	obj,
+	opt,
+	type PiRoamPrincipal,
+	queries,
+	query,
+	type Static,
+	str,
+} from "@earendil-works/pi-roam/v1";
+import { ForwardId, ForwardName, Opened, Port } from "@earendil-works/pi-roam/v1/ports";
+import { messages } from "./messages.ts";
+import { alwaysOnPlugin } from "./plugin.ts";
+
+/** The most forwards this device has at once. */
+export const MAX_FORWARDS = 50;
+
+/** One forward of this device as stored (see the file's head; `name` `""`: none). */
+export const StoredForward = obj({ forward: ForwardId, port: Port, name: str(), opened: Opened });
+
+/** One forward of this device as stored (see `StoredForward`). */
+export type StoredForward = Static<typeof StoredForward>;
+
+/** The forwards, by id. Index `by_port`: one forward per port, and the list in port order. */
+const Rows = alwaysOnPlugin.table("forwards", {
+	version: 1,
+	columns: {
+		forward: str<ForwardId>(),
+		port: int(),
+		name: str(),
+		opened: json(Opened, { version: 1 }),
+	},
+	key: ["forward"],
+	indexes: { by_port: ["port", "forward"] },
+});
+
+/** This device's forwards and their writes. */
+export const DeviceForwardsStore = alwaysOnPlugin.local("device-forwards", {
+	version: 1,
+	params: {},
+	members: {
+		/** Every forward, by port (at most `MAX_FORWARDS`). */
+		forwards: queries(StoredForward, { all: obj({}) }),
+		/**
+		 * Forwards `port`: the forward of that port with the name given changed (`opened` kept), else a new one (no name:
+		 * none). Answers the forward stored.
+		 */
+		open: method(obj({ port: Port, name: opt(ForwardName), opened: Opened }), StoredForward),
+		/** Closes forward `forward`. Safe to repeat. */
+		close: method(obj({ forward: ForwardId }), nul()),
+	},
+});
+
+/** Every forward in port order (index `by_port`, read whole). */
+const byPort = (_args: Record<never, never>) => query(Rows).orderBy((row) => row.port, "asc");
+
+/** Serves `DeviceForwardsStore` on `host`. */
+export function serveDeviceForwards(host: FacetHost<PiRoamPrincipal>): void {
+	host.serve(DeviceForwardsStore, (_params, self) => {
+		const rows = self.table(Rows);
+		return {
+			forwards: self.queries(rows, { map: (row) => row }, { all: byPort }),
+			open: ({ port, name, opened }, ctx) =>
+				self.tx(async (tx) => {
+					// Index `by_port`: the port fixed.
+					const ofPort = query(Rows).where((row) => eq(row.port, port));
+					const [found] = (await tx.page(rows, ofPort, 1)).items;
+					if (found !== undefined) {
+						const changed = { ...found, name: name ?? found.name };
+						tx.update(rows, { forward: found.forward }, { name: changed.name });
+						return changed;
+					}
+					// Index `by_port`: every forward, at most `MAX_FORWARDS`.
+					const taken = new Set<string>();
+					for await (const row of tx.rows(rows, byPort({}))) taken.add(row.forward);
+					if (taken.size >= MAX_FORWARDS) throw tooMany();
+					const row = { forward: newId(taken), port, name: name ?? "", opened };
+					tx.put(rows, row);
+					return row;
+				}, ctx),
+			close: ({ forward }, ctx) =>
+				self.tx(async (tx) => {
+					tx.delete(rows, { forward });
+					return null;
+				}, ctx),
+		};
+	});
+}
+
+const ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
+
+/** An id's length: 10 of 36 characters, as pi-env makes its own. */
+const ID_LENGTH = 10;
+
+/** A random forward id none of `taken` has. */
+function newId(taken: ReadonlySet<string>): ForwardId {
+	for (;;) {
+		let id = "";
+		for (let at = 0; at < ID_LENGTH; at++) id += ID_ALPHABET[randomInt(ID_ALPHABET.length)];
+		// Made here, of `ForwardId`'s alphabet and length: its one minting point on this device.
+		if (!taken.has(id)) return id as ForwardId;
+	}
+}
+
+/** The refusal of a forward this device doesn't have. */
+export function noForward(forward: ForwardId) {
+	return invalid("args", `always-on: this device has no forward ${forward}`, {
+		message: messages.message("noForward"),
+	});
+}
+
+/** The refusal of one forward more than `MAX_FORWARDS`. */
+function tooMany() {
+	return invalid("args", `always-on: this device has ${MAX_FORWARDS} forwards already: close one first`, {
+		message: messages.message("tooManyForwards", MAX_FORWARDS),
+	});
+}

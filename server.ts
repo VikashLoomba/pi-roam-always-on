@@ -1,94 +1,85 @@
-// The plugin on the server: the engine kept running for the server's life, the relay that admits the tunnel's page
-// requests, the tailnet HTTPS host admission when Tailscale serving is active, and the thing that shows and changes it all.
+// The Always-on plugin on the server: the remote Pis this one shows, this Pi shared with the computers let in, their
+// machines, sign-ins and port forwards on it, over tailcat or Tailscale. Laid out as the Radius plugin
+// (`server.ts`), whose part each file takes where it has one.
 
-import {
-	type Caller,
-	type Ctx,
-	callerKeyOf,
-	contribute,
-	defineFacet,
-	forbidden,
-	invalid,
-	type PiRoamPrincipal,
-	PluginError,
-} from "@earendil-works/pi-roam/v1";
-import { Http, OwnerAccess, thingServer } from "@earendil-works/pi-roam/v1/server";
-import { AlwaysOnKind } from "./contract.ts";
-import { Engine, serveEngine } from "./engine.ts";
-import { serveAlwaysOnMachine } from "./machine.ts";
-import { messages } from "./messages.ts";
+import { contribute, defineFacet } from "@earendil-works/pi-roam/v1";
+import { type Connection, Http } from "@earendil-works/pi-roam/v1/server";
+import { type MachineHost, MachineHosts } from "@earendil-works/pi-roam/v1/server/environments";
+import { RelayedIdentities, SignInProviders } from "@earendil-works/pi-roam/v1/server/sign-in";
+import { serveAgents } from "./channel.ts";
+import { serveCommandPairing } from "./command-pairing.ts";
+import { serveCommands } from "./commands.ts";
+import { alwaysOnConnector } from "./connector.ts";
+import { serveDeviceForwards } from "./device-forwards.ts";
+import { serveLinksStore } from "./links-store.ts";
+import { serveLocalTailscale } from "./local-tailscale.ts";
+import { serveMachine } from "./machine.ts";
+import { AlwaysOnChannels, serveChannels } from "./machine-channels.ts";
+import { serveMachineForwards } from "./machine-forwards.ts";
+import { serveMachinePorts } from "./machine-ports.ts";
 import { alwaysOnPlugin } from "./plugin.ts";
-import { RELAY, verified } from "./relay.ts";
+import { serveRelaySwitch } from "./relay-switch.ts";
+import { RemoteOwnerSignIn, remoteIdentities } from "./remote-identities.ts";
+import { markRelays } from "./remote-mark.ts";
+import { serveRemotes } from "./remotes.ts";
+import { serveAlwaysOnKind } from "./remotes-kind.ts";
+import { serveSetup } from "./setup.ts";
+import { Sharing, serveSharing } from "./sharing.ts";
+import { serveStore } from "./store.ts";
+import { AlwaysOnSync, serveSync } from "./sync.ts";
+import { serveTailcatClient } from "./tailcat-client.ts";
+import { serveTailscaleNode, TailscaleNode } from "./tailscale-node.ts";
+import { serveTargets } from "./targets.ts";
 
 export default defineFacet((host) => {
-	serveEngine(host);
-	serveAlwaysOnMachine(host, (self) => self.get(Engine, {}).online);
-	contribute(host, alwaysOnPlugin.id("links"), (self) => {
-		const engine = self.get(Engine, {});
-		self.contribute(Http, {
-			relays: [{ name: RELAY, verify: ({ headers }) => verified(headers, engine.hashes.value) }],
-		});
+	serveLinksStore(host);
+	serveTailcatClient(host);
+	serveLocalTailscale(host);
+	serveTailscaleNode(host);
+	serveDeviceForwards(host);
+	serveSharing(host);
+	serveRemotes(host);
+	serveRelaySwitch(host);
+	serveSetup(host);
+	serveAlwaysOnKind(host);
+	serveAgents(host);
+	serveMachinePorts(host);
+	serveStore(host);
+	serveMachine(host);
+	serveChannels(host);
+	serveTargets(host);
+	serveSync(host);
+	// Held for the plugin's life: a computer's machine is made though nobody looks.
+	contribute(host, alwaysOnPlugin.id("sync-holder"), (object) => {
+		object.get(AlwaysOnSync, {});
 	});
-	contribute(host, alwaysOnPlugin.id("https-host"), (self) => {
-		const engine = self.get(Engine, {});
-		self.contribute(
+	// Each machine's connection by its host: made by the connector, read by the machines' forward carrier.
+	const connections = new WeakMap<MachineHost, Connection>();
+	contribute(host, alwaysOnPlugin.id("connector"), (object) => {
+		object.contribute(MachineHosts, alwaysOnConnector(object.get(AlwaysOnChannels, {}), connections));
+	});
+	contribute(host, alwaysOnPlugin.id("machine-forwards-holder"), (object) =>
+		serveMachineForwards(object, connections),
+	);
+	contribute(host, alwaysOnPlugin.id("remote-holder"), (object) => {
+		const sharing = object.get(Sharing, {});
+		object.contribute(Http, { relays: markRelays(() => sharing.paired.value.map(({ hash }) => hash)) });
+		object.contribute(
+			RelayedIdentities,
+			remoteIdentities(() => sharing.paired.value),
+		);
+		object.contribute(SignInProviders, RemoteOwnerSignIn);
+	});
+	// The host name this Pi answers at while it serves its tailnet directly.
+	contribute(host, alwaysOnPlugin.id("https-host"), (object) => {
+		const { httpsUrl } = object.get(TailscaleNode, {});
+		object.contribute(
 			Http,
-			self.derive([engine.httpsHost], ([httpsHost]) => ({ hosts: httpsHost === null ? [] : [httpsHost] })),
+			object.derive([httpsUrl], ([url]) => ({
+				hosts: url?.startsWith("https://") ? [url.slice("https://".length)] : [],
+			})),
 		);
 	});
-	thingServer(host, AlwaysOnKind, {
-		implement: ({ caller, self }) => {
-			const engine = self.get(Engine, {});
-			/** `act` for an owner, its refusal in words on the page. */
-			const owned =
-				<A, R>(act: (args: A, ctx: Ctx<PiRoamPrincipal>) => Promise<R>) =>
-				async (args: A, ctx: Ctx<PiRoamPrincipal>): Promise<R> => {
-					await ownerOnly(caller, ctx);
-					try {
-						return await act(args, ctx);
-					} catch (error) {
-						if (error instanceof PluginError) throw error;
-						const text = error instanceof Error ? error.message : String(error);
-						throw invalid("args", `always-on: ${text}`, { message: messages.message("failed", text) });
-					}
-				};
-			return {
-				computer: () => engine.computer,
-				systemTailscale: () => engine.systemTailscale,
-				tailscale: () => engine.tailscale,
-				shareRelay: () => engine.shareRelay,
-				tailscaleHttps: () => engine.tailscaleHttps,
-				remotes: () => engine.remotes,
-				clients: () => engine.clients,
-				setup: () => engine.setup,
-				relaySwitch: () => engine.relaySwitch,
-				pair: owned((args, ctx) => engine.pair(args, ctx)),
-				setOn: owned((args, ctx) => engine.setOn(args, ctx)),
-				setShareMachine: owned((args, ctx) => engine.setShareMachine(args, ctx)),
-				updateRemote: owned((args, ctx) => engine.updateRemote(args, ctx)),
-				remove: owned((args, ctx) => engine.remove(args, ctx)),
-				revoke: owned((args, ctx) => engine.revoke(args, ctx)),
-				look: owned((args, ctx) => engine.look(args, ctx)),
-				trustHost: owned((args, ctx) => engine.trustHost(args, ctx)),
-				install: owned((args, ctx) => engine.install(args, ctx)),
-				cancelSetup: owned((args, ctx) => engine.cancelSetup(args, ctx)),
-				setShareRelay: owned((args, ctx) => engine.setShareRelay(args, ctx)),
-				setTailscaleHttps: owned((args, ctx) => engine.setTailscaleHttps(args, ctx)),
-				startTailscale: owned((args, ctx) => engine.startTailscale(args, ctx)),
-				logoutTailscale: owned((args, ctx) => engine.logoutTailscale(args, ctx)),
-				refreshLocalTailscale: owned((args, ctx) => engine.refreshLocalTailscale(args, ctx)),
-				switchRemoteRelay: owned((args, ctx) => engine.switchRemoteRelay(args, ctx)),
-				cancelSwitch: owned((args, ctx) => engine.cancelSwitch(args, ctx)),
-			};
-		},
-	});
+	serveCommandPairing(host);
+	serveCommands(host);
 });
-
-/** Refuses anyone but an owner: a pairing gives owner access, and a setup runs as this computer's user. */
-async function ownerOnly(caller: Caller, ctx: Ctx<PiRoamPrincipal>): Promise<void> {
-	if (caller.kind === "person") {
-		const access = await ctx.get(OwnerAccess, { callerKey: callerKeyOf(caller) });
-		if (access.owner.value) return;
-	}
-	throw forbidden("always-on: an owner only", { message: messages.message("ownerOnly") });
-}

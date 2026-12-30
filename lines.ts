@@ -1,8 +1,12 @@
 // One JSON line each way over a stream socket: how Pi's own local sockets talk, and the gate behind the tunnel.
 
 import { connect, type NetConnectOpts, type Socket } from "node:net";
+import { type Duplex, pipeline } from "node:stream";
 
 const MAX_LINE = 1024 * 1024;
+
+/** The most a line that starts a stream has. */
+const MAX_HEADER = 16 * 1024;
 
 /** Sends `request` as a line and resolves with the answer line's JSON; rejects on an error, an early end or `ms`. */
 export function askLine(to: NetConnectOpts, request: unknown, ms: number): Promise<unknown> {
@@ -66,4 +70,41 @@ export function fields(value: unknown): Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value)
 		? (value as Record<string, unknown>)
 		: {};
+}
+
+/** Reads the JSON line a stream starts with; `done` gets it and the bytes after it, the socket paused. */
+export function readHeader(socket: Socket, done: (header: Record<string, unknown>, rest: Buffer) => void): void {
+	readLineRaw(socket, (line, rest) => {
+		try {
+			done(fields(JSON.parse(line)), rest);
+		} catch {
+			socket.destroy();
+		}
+	});
+}
+
+/** As `readHeader`, for a line of plain text. */
+export function readLineRaw(socket: Socket, done: (line: string, rest: Buffer) => void): void {
+	let head = Buffer.alloc(0);
+	const onData = (chunk: Buffer) => {
+		head = Buffer.concat([head, chunk]);
+		const end = head.indexOf(0x0a);
+		if (end < 0) {
+			if (head.length > MAX_HEADER) socket.destroy();
+			return;
+		}
+		socket.off("data", onData);
+		socket.pause();
+		done(head.subarray(0, end).toString("utf8"), head.subarray(end + 1));
+	};
+	socket.on("data", onData);
+}
+
+/** Joins two streams both ways: each direction ends as its source does, and both streams go when one fails. */
+export function joined(one: Duplex, other: Duplex): void {
+	// A program may still answer after its client finished sending.
+	one.allowHalfOpen = true;
+	other.allowHalfOpen = true;
+	pipeline(one, other, () => {});
+	pipeline(other, one, () => {});
 }

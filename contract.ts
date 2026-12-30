@@ -15,6 +15,7 @@ import {
 	obj,
 	oneOf,
 	opt,
+	Problem,
 	type Static,
 	str,
 	union,
@@ -52,6 +53,7 @@ export const LinkNow = union([
 	obj({ kind: lit("connected"), port: int() }),
 	obj({ kind: oneOf("unreachable", "failed"), problem: str() }),
 ]);
+export type LinkNow = Static<typeof LinkNow>;
 
 export const MachineLinkState = oneOf("off", "connecting", "connected", "failed");
 export type MachineLinkState = Static<typeof MachineLinkState>;
@@ -154,20 +156,36 @@ export const RelaySwitch = union([
 ]);
 export type RelaySwitch = Static<typeof RelaySwitch>;
 
-/** A paired client computer exposed in this Pi's Machines list (`pi.environments.machine`). */
-export const AlwaysOnMachine = alwaysOnPlugin.thing("machine", {
+/** A paired computer's data as a machine: the key it is let in by. */
+export const MachineFacts = obj({ key: str({ max: 120 }) });
+
+/** The machine kind as released first (0.3.0): its key and whether its computer is connected. */
+const AlwaysOnMachineV1 = alwaysOnPlugin.thing("machine", {
 	implements: Machine,
 	version: 1,
-	input: obj({ key: str({ min: 1, max: 120 }) }),
 	state: { key: str({ max: 120 }), online: bool() },
 	ticks: {
-		edit: { label: messages.message("tickEdit"), for: "people", atLeast: editor, gives: ["key", "online"] },
+		edit: { label: messages.message("tickEdit"), for: "people", gives: ["key", "online"], atLeast: editor },
 	},
+	input: obj({ key: str({ min: 1, max: 120 }) }),
 });
+
+/** What the sync hands a make over: the computer's key, and the name it gave then (left out by a make before 0.8.0). */
+export const MachineInput = obj({ key: str({ min: 1, max: 120 }), name: opt(str()) });
+
+/**
+ * A paired client computer exposed in this Pi's Machines list (`pi.environments.machine`). Version 2 (0.8.0) adds why
+ * it couldn't be reached last (`problem`), as the Radius machine's, and its computer's name to its input.
+ */
+export const AlwaysOnMachine = AlwaysOnMachineV1.evolve(
+	(e) => e.addState("problem", union([Problem, nul()])).changeTick("edit", { gives: ["key", "online", "problem"] }),
+	{ input: MachineInput },
+);
 export type AlwaysOnMachineId = IdOf<typeof AlwaysOnMachine>;
 export const AlwaysOnMachineId = str<AlwaysOnMachineId>({ min: 1, max: 200 });
 
-export const AlwaysOnKind = alwaysOnPlugin.thing("remotes", {
+/** The kind as released first. */
+const AlwaysOnKindV1 = alwaysOnPlugin.thing("remotes", {
 	version: 1,
 	seed: { name: "Always-on Pi", input: {} },
 	input: obj({}),
@@ -253,3 +271,45 @@ export const AlwaysOnKind = alwaysOnPlugin.thing("remotes", {
 		},
 	},
 });
+
+/**
+ * The one always-on thing. Version 2 (0.8.0) adds the paired computers whose machine was deleted by hand
+ * (`deletedMachines`, their keys) and adding one back (`addMachine`), as the Radius account's.
+ */
+export const AlwaysOnKind = AlwaysOnKindV1.evolve((e) =>
+	e
+		.addState("deletedMachines", arr(str()))
+		.addMethod("addMachine", obj({ key: str() }), nul())
+		.changeTick("manage", {
+			gives: [
+				"computer",
+				"systemTailscale",
+				"tailscale",
+				"shareRelay",
+				"tailscaleHttps",
+				"remotes",
+				"clients",
+				"setup",
+				"relaySwitch",
+				"pair",
+				"setOn",
+				"setShareMachine",
+				"updateRemote",
+				"remove",
+				"revoke",
+				"look",
+				"trustHost",
+				"install",
+				"cancelSetup",
+				"setShareRelay",
+				"setTailscaleHttps",
+				"startTailscale",
+				"logoutTailscale",
+				"refreshLocalTailscale",
+				"switchRemoteRelay",
+				"cancelSwitch",
+				"deletedMachines",
+				"addMachine",
+			],
+		}),
+);

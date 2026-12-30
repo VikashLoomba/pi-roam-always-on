@@ -5,10 +5,10 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { gateAnswer } from "../gate.ts";
 import { answerLine } from "../lines.ts";
 import { hashOf, pairingCode, pairingOf, relayOf, tsNodeHostname } from "../pairing.ts";
-import { gateAnswer } from "../share.ts";
-import { needsPluginUpdateForRelay, parseRemoteInspection } from "../ssh.ts";
+import { needsPluginUpdate, parseRemoteInspection } from "../ssh.ts";
 import {
 	cliEnv,
 	fetchLocalApiStatus,
@@ -105,7 +105,7 @@ test("parseRemoteInspection parses real status.json and fallback tsnet state in 
 		"ROAM installed",
 		"PI default running 8798",
 		"PLUGIN default 0.7.0",
-		'STATUS default {"version":"0.7.0","relay":"tailscale","tailscaleState":"Running","tailscaleHost":"pi-vikash-system","tailscaleIp":"100.116.100.62"}',
+		'STATUS default {"version":"0.7.0","relay":"tailscale","tailscaleState":"Running","tailscaleHost":"pi-devbox","tailscaleIp":"100.64.0.62"}',
 		"PI legacy running 8799",
 		"PLUGIN legacy 0.4.0",
 		"TSSTATE legacy 1",
@@ -121,7 +121,7 @@ test("parseRemoteInspection parses real status.json and fallback tsnet state in 
 				pluginVersion: "0.7.0",
 				pluginRelay: "tailscale",
 				tailscaleProvisioned: true,
-				tailscaleHost: "pi-vikash-system",
+				tailscaleHost: "pi-devbox",
 			},
 			{
 				name: "legacy",
@@ -135,17 +135,16 @@ test("parseRemoteInspection parses real status.json and fallback tsnet state in 
 	});
 });
 
-test("needsPluginUpdateForRelay updates only pre-0.4.0 remotes for Tailscale", () => {
-	assert.equal(needsPluginUpdateForRelay(undefined, "tailscale"), false);
-	assert.equal(needsPluginUpdateForRelay("0.2.0", "tailcat"), false);
-	assert.equal(needsPluginUpdateForRelay("0.3.0", "tailscale"), true);
-	assert.equal(needsPluginUpdateForRelay("unknown", "tailscale"), true);
-	assert.equal(needsPluginUpdateForRelay("0.4.0", "tailscale"), false);
-	assert.equal(needsPluginUpdateForRelay("0.7.0", "tailscale"), false);
+test("a remote whose plugin has no pairing command is updated first", () => {
+	assert.equal(needsPluginUpdate(undefined), false);
+	assert.equal(needsPluginUpdate("0.7.1"), true);
+	assert.equal(needsPluginUpdate("unknown"), true);
+	assert.equal(needsPluginUpdate("0.8.0"), false);
+	assert.equal(needsPluginUpdate("1.0.0"), false);
 });
 
 test("tsNodeHostname prefixes pi- once and stays DNS-label safe", () => {
-	assert.equal(tsNodeHostname("vikash-system"), "pi-vikash-system");
+	assert.equal(tsNodeHostname("devbox"), "pi-devbox");
 	assert.equal(tsNodeHostname("MacBook-Pro.local"), "pi-macbook-pro");
 	assert.equal(tsNodeHostname("pi-server"), "pi-server");
 	assert.equal(tsNodeHostname("---"), "pi-always-on");

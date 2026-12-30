@@ -3,14 +3,13 @@
 // machine rights, live Work revocation on relayed channels), and real coding tools executing on the client via `worker.ts`.
 
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
 import { chmod, cp, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT, type Context, type FolderPath, until, withAbortSignal } from "@earendil-works/pi-roam/v1";
-import { Machines } from "@earendil-works/pi-roam/v1/environments";
+import { Machines, ThisDevice } from "@earendil-works/pi-roam/v1/environments";
 import {
 	Connection,
 	fauxAssistantMessage,
@@ -21,6 +20,7 @@ import {
 	piEnvDaemons,
 } from "@earendil-works/pi-roam/v1/server";
 import { machineHome } from "@earendil-works/pi-roam/v1/server/environments";
+import { ForwardCarriers } from "@earendil-works/pi-roam/v1/server/ports";
 import {
 	builtInPlugin,
 	ids,
@@ -35,14 +35,15 @@ import {
 	thingsStore,
 	within,
 } from "@earendil-works/pi-roam/v1/testing";
-import { AgentClient } from "../agent-tunnel.ts";
 import { AlwaysOnKind, AlwaysOnMachine, type AlwaysOnMachineId } from "../contract.ts";
+import { askLine, fields } from "../lines.ts";
+import { MachineAgent } from "../machine-agent.ts";
 import { AlwaysOnTargets } from "../own.ts";
-import { pairingOf } from "../pairing.ts";
 import { relayed } from "../relayed.ts";
+import { pairWith } from "./paired-pi.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const PLUGIN_FILE = /^(plugin\.json|[^.].*\.tsx?)$/;
+const PLUGIN_FILE = /^(plugin\.json|[^.].*\.(tsx?|css))$/;
 const LEAVE_OUT = [
 	"agent-to-agent",
 	"auth",
@@ -66,37 +67,17 @@ const LEAVE_OUT = [
 	"mentions",
 	"model-tools",
 	"onboarding",
-	"ports",
 	"preferences",
 	"public-address",
 	"radius",
 	"search",
 	"shell-env",
-	"sign-in",
 	"ssh",
 	"subagents",
 	"terminals",
 	"translations",
 	"vcs",
 ];
-
-async function pairClient(server: TestServer, key: string, name: string, signal: AbortSignal): Promise<string> {
-	const dir = join(server.dataDir, "always-on");
-	const id = randomBytes(8).toString("hex");
-	const answerPath = join(dir, `pair-answer-${id}`);
-	await writeFile(join(dir, "pair-request.json"), JSON.stringify({ id, key, name }));
-	while (!signal.aborted) {
-		try {
-			const text = (await readFile(answerPath, "utf8")).trim();
-			assert.ok(text.startsWith("ok "), `pair request failed: ${text}`);
-			return pairingOf(text.slice(3)).token;
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-			await new Promise((resolve) => setTimeout(resolve, 20));
-		}
-	}
-	throw new Error("aborted waiting for pair answer");
-}
 
 describe("Always-on client machines in Pi Roam", () => {
 	let stagedDir: string;
@@ -106,7 +87,7 @@ describe("Always-on client machines in Pi Roam", () => {
 	let me: PagePerson;
 
 	before(async () => {
-		// Stub `tailcat` on PATH so `Links` never downloads from GitHub while real `AgentHub`/`pi-env` run locally.
+		// Stub `tailcat` on PATH so `Links` never downloads from GitHub while a real `pi-env agent` runs locally.
 		fakeBinDir = await mkdtemp(join(tmpdir(), "aop-bin-"));
 		const bin = join(fakeBinDir, "tailcat");
 		await writeFile(
@@ -138,14 +119,24 @@ describe("Always-on client machines in Pi Roam", () => {
 	async function connectMac(key: string, name: string, ctx: Context, signal: AbortSignal) {
 		const daemon = piEnvDaemons().local;
 		assert.ok(daemon !== undefined, "local pi-env daemon is required");
-		const token = await pairClient(server, key, name, signal);
-		const agent = new AgentClient({
-			target: { path: join(server.dataDir, "always-on", "agent.sock") },
+		const token = await pairWith(server.dataDir, key, name, signal);
+		const state = await mkdtemp(join(tmpdir(), "aop-agent-"));
+		const running = new MachineAgent({
+			gateway: { path: join(server.dataDir, "always-on", "agent.sock") },
 			token,
-			key,
 			name,
 			daemon,
+			state,
+			log: () => {},
+			changed: () => {},
 		});
+		const agent = {
+			token,
+			close: async () => {
+				await running.close();
+				await rm(state, { recursive: true, force: true });
+			},
+		};
 		const store = await thingsStore(server.host, ctx);
 		const client = await server.client(me, ctx);
 		let machineId!: AlwaysOnMachineId;
@@ -183,6 +174,78 @@ describe("Always-on client machines in Pi Roam", () => {
 				({ rows }) => rows.every((each) => each.machine !== machineId),
 				within("removed from Machines on revoke", cctx),
 			);
+		}, ctx);
+	});
+
+	it("forwards a computer's ports to the other paired computers, from one machine at a time", async (t) => {
+		const ctx = withAbortSignal(t.signal, BACKGROUND_CONTEXT);
+		const { agent, machineId } = await connectMac(`nodekey:${"5".repeat(64)}`, "Forward Mac", ctx, t.signal);
+		t.after(() => agent.close());
+		const other = await pairWith(server.dataDir, `nodekey:${"6".repeat(64)}`, "Other", t.signal);
+
+		const carriers = await server.host.registry(ForwardCarriers, ctx);
+		const carrier = carriers.value.get(AlwaysOnMachine.name)!.value;
+		const opened = { kind: "person", person: me.person } as const;
+		const forward = await carrier.open(machineId, { port: 45173, name: "web", opened }, ctx);
+		assert.deepEqual(
+			{ ...forward, forward: "" },
+			{
+				forward: "",
+				port: 45173,
+				name: "web",
+				public: false,
+				opened,
+				url: "http://localhost:45173",
+				publicUrl: null,
+			},
+		);
+
+		const gate = { path: join(server.dataDir, "always-on", "gate.sock") };
+		const told = async (token: string) => fields(await askLine(gate, { token, ask: "link" }, 5000)).forwards;
+		assert.deepEqual(await told(other), [{ forward: forward.forward, port: 45173 }]);
+		assert.deepEqual(await told(agent.token), [], "its own port is on its localhost already");
+
+		await refused(carrier.open(machineId, { port: 45174, public: true, opened }, ctx), "invalid", "notPublic");
+		const thisDevice = await server.host.root(
+			async (sctx) => (await sctx.get(OneThing, { kind: ThisDevice.name })).thing.value,
+			ctx,
+		);
+		const device = carriers.value.get(ThisDevice.name)!.value;
+		await refused(device.open(thisDevice as never, { port: 45173, opened }, ctx), "invalid", "portTaken");
+
+		await carrier.close(machineId, forward.forward, ctx);
+		assert.deepEqual(await told(other), []);
+	});
+
+	it("keeps a machine deleted by hand away until an owner adds it back", async (t) => {
+		const ctx = withAbortSignal(t.signal, BACKGROUND_CONTEXT);
+		const key = `nodekey:${"7".repeat(64)}`;
+		const { agent, machineId, pi, store, ownerClient } = await connectMac(key, "Deleted Mac", ctx, t.signal);
+		t.after(() => agent.close());
+		const alwaysOnId = await server.host.root(
+			async (sctx) => (await sctx.get(OneThing, { kind: AlwaysOnKind.name })).thing.value,
+			ctx,
+		);
+		await ownerClient.root(async (cctx) => {
+			const alwaysOn = await cctx.get(AlwaysOnKind.contract, { workspace: pi, thing: alwaysOnId as never });
+			const machines = await cctx.get(Machines, { workspace: pi });
+			const listed = (there: boolean) =>
+				until(
+					machines.machines,
+					({ rows }) => rows.some((each) => each.machine === machineId) === there,
+					within(there ? "listed again" : "gone from Machines", cctx),
+				);
+			await store.remove({ workspace: pi, thing: machineId }, ctx);
+			await listed(false);
+			await until(alwaysOn.deletedMachines!, (keys) => keys.includes(key), within("marked as deleted", cctx));
+			assert.ok(
+				alwaysOn.clients!.value.some((each) => each.key === key && each.online),
+				"it stays let in",
+			);
+
+			await alwaysOn.addMachine!({ key }, cctx);
+			await listed(true);
+			assert.ok(!alwaysOn.deletedMachines!.value.includes(key));
 		}, ctx);
 	});
 

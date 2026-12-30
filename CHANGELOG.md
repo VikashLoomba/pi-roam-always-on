@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.8.0]
+
+- Port forwards for a remote Pi, in Pi Roam's own **Port forwards** settings and agent tools: this plugin carries the
+  forwards of the remote's **This device** (`ForwardCarriers`) while a computer is paired with it, as the Radius plugin
+  does over its relay. A forwarded port opens at the same port of `localhost` on the paired computers, over either relay.
+- A computer shared as a machine runs `pi-env agent`, as a Radius machine does, enrolled at the remote Pi in place of
+  Radius; it ran a `pi-env serve` for each stream over a tunnel of the plugin's own before. Commands there get the login
+  shell's environment, and a computer that slept reconnects by the agent's own heartbeat. Both Pis need 0.8.0 for it.
+- The ports of a computer shared as a machine forward too, to the other paired computers, as a Radius machine's do: its
+  agent keeps the forwards.
+- A shared computer's machine deleted on the remote Pi stays deleted until **Add it back** in the settings there, as a
+  Radius machine; it came back at the computer's next connect before.
+- A shared computer's machine is unavailable once connecting to it failed, as a Radius machine, no longer as soon as the
+  computer disconnects; it is available again as the computer comes back.
+- A paired computer signs in to the remote Pi as itself (`RelayedIdentities`, `SignInProviders`), as the Radius plugin
+  does, in place of a one-time owner link: its sign-ins count only from that computer, and revoking it ends them. The
+  app signs in again by itself once after the update.
+- `setup.sh` and the setup over SSH let a computer in with the plugin's own commands (`always-on-pair`,
+  `always-on-status`), as `pi-roam login` signs in to Radius, in place of files the plugin watched for. They update a
+  remote older than 0.8.0 first; a desktop older than that can't set up a remote of 0.8.0.
+- A paired computer's machine says in its Settings why it couldn't be reached.
+- The server code is laid out as the Radius plugin's: its machine files are the same, and what one class ran (tunnels,
+  sharing, remotes, setup, relay switches) is an object each. Pairings and settings stay as they are.
+- The desktop holds one connection to the remote, told at once of its forwards, port and version, as the Radius plugin
+  holds its own link; it asked anew every 10 seconds before. A remote older than 0.8.0 is still asked.
+- A Pi that stops or restarts ends its links before its tunnel, and a computer that lost its link opens a new tunnel for
+  each try, as the Radius plugin does.
+- Fixed a remote that could stay unreachable for minutes after a disconnect and reconnect over Tailcat: the old tailcat
+  lived on while a connection was open, beside the new one with the same key.
+
 ## [0.7.1]
 
 - Fixed local Tailscale detection on macOS when running inside `Pi.app`: replaced the 15-second CLI polling loop

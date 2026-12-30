@@ -5,12 +5,14 @@ import { type AddressInfo, connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { gateAnswer } from "../gate.ts";
 import { answerLine } from "../lines.ts";
+import { closeProxy, openProxy, SignInGrants } from "../page-proxy.ts";
 import { entryName, hashOf, known, pairingCode, pairingOf } from "../pairing.ts";
 import { PLUGIN_VERSION } from "../plugin.ts";
-import { closeProxy, openProxy, verified } from "../relay.ts";
 import { localLink, localStatus } from "../remote.ts";
-import { gateAnswer, Share } from "../share.ts";
+import { verified } from "../remote-mark.ts";
+import { Share } from "../share.ts";
 import { parseRemoteInspection, shownLine, targetOf } from "../ssh.ts";
 
 test("the remote's pids never reach this computer", () => {
@@ -72,7 +74,7 @@ test("PLUGIN_VERSION matches plugin.json", async () => {
 });
 
 test("sharing with nobody named is refused: tailcat would let everyone in", async () => {
-	const options = { dataDir: "/nonexistent", port: 1, clients: [], tailcat: "", log: () => {} };
+	const options = { dataDir: "/nonexistent", port: 1, clients: [], gateSocket: "", tailcat: "", log: () => {} };
 	await assert.rejects(Share.open(options), /no client/);
 });
 
@@ -136,7 +138,7 @@ test("the proxy marks requests for the relay, and drops marks and hosts that are
 	await new Promise<void>((resolve) => spare.listen(0, "127.0.0.1", resolve));
 	const { port } = spare.address() as AddressInfo;
 	await new Promise((resolve) => spare.close(resolve));
-	const proxy = await openProxy({ port, tunnel, token, remotePort: () => 8799 });
+	const proxy = await openProxy({ port, tunnel, token, remotePort: () => 8799, grants: new SignInGrants(port) });
 	try {
 		const send = (head: string) =>
 			new Promise<string>((resolve, reject) => {
@@ -153,7 +155,9 @@ test("the proxy marks requests for the relay, and drops marks and hosts that are
 		const upgrade = `Host: localhost:${port}\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n`;
 		assert.match(await send(`GET /ws HTTP/1.1\r\n${upgrade}`), /101[\s\S]*hi$/);
 		assert.match(await send("GET / HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n"), /403/);
-		assert.equal(seen.length, 2);
+		// An address that is none ends its own request only.
+		assert.match(await send(`GET // HTTP/1.1\r\nHost: localhost:${port}\r\nConnection: close\r\n\r\n`), /page/);
+		assert.equal(seen.length, 3);
 		for (const [at, name] of ["127.0.0.1", "localhost"].entries()) {
 			const headers = seen[at] as Headers;
 			assert.equal(headers.get("host"), "127.0.0.1:8799");

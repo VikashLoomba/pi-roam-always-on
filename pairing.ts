@@ -12,7 +12,7 @@ export type Pairing = {
 	readonly address: string;
 	/** Optional Tailscale MagicDNS hostname (`pi-box.tail123.ts.net`) for direct HTTPS access. */
 	readonly dnsName?: string;
-	/** This client's own secret: the gate, the relay and the agent hub ask for it. */
+	/** This client's own secret: the gate, the relay and the gateway ask for it. */
 	readonly token: string;
 	/** The port the Pi's server listened on when the code was made. */
 	readonly port: number;

@@ -52,17 +52,50 @@ The remote Pi has its own sessions, settings and model sign-ins: sign in to a mo
 ## Share this computer as a machine
 
 In **Global → Settings → Always-on Pi** on the desktop app, turn on **Share this computer as a machine** under a remote
-Pi. The desktop app opens a reverse `pi-env` channel over the active tunnel (port 82), and the remote Pi adds this
-computer to its **Machines** list (`vikash.always-on.machine`) so sessions there can run tools, terminals and Files on
-it while the desktop app is open. Revoking the computer on the remote Pi disconnects it and removes its machine.
+Pi. The desktop app runs `pi-env agent`, the program that makes a computer a machine at Radius, with the remote Pi as
+its gateway over the active tunnel (port 82). The remote Pi adds this computer to its **Machines** list
+(`vikash.always-on.machine`) so sessions there can run tools, terminals and Files on it, with your login shell's
+environment, while the desktop app is open. Revoking the computer on the remote Pi disconnects it and removes its
+machine. Both Pis need this plugin at 0.8.0 or later for it.
+
+A machine deleted on the remote Pi stays deleted, though its computer stays paired. **Add it back** beside that computer
+in the remote Pi's **Always-on Pi** settings makes it again.
+
+## Port forwards
+
+A dev server on the remote Pi's computer opens on yours. Forward its port as in any Pi: an agent there does it with its
+port forward tools, or you do in the remote Pi's **Global → Settings → Port forwards**. It opens at the same port here:
+port 5173 there is `http://localhost:5173` on each paired computer, over Tailcat and Tailscale alike.
+
+A computer shared as a machine forwards its ports the same way: a dev server an agent of the remote Pi runs on your Mac
+opens at `http://localhost:5173` on your other paired computers too. On the Mac itself that address is the dev server's
+own.
+
+- It opens as soon as it is forwarded, while your computer is connected to the remote, and closes with it.
+- Both Pis need this plugin at 0.8.0 or later.
+- A computer's own forwards are kept on it by its `pi-env agent`, as a Radius machine's are, and carry HTTP and
+  WebSockets. They close while it is away and open again as it comes back.
+- A port forwards from one machine at a time, as every forward of it would open at the same address.
+- A port something else uses on your computer can't open there until it is free.
+- Forwards are never public, and never the remote Pi's own port.
+- While a computer is paired with a Pi, this plugin carries the forwards of that Pi's **This device**, and the Radius
+  plugin's are not listed there. Those of its Radius machines stay the Radius plugin's.
 
 ## Security
 
 - A pairing code is a secret. With your Mac's key it makes its holder an owner of the remote Pi. Your Mac keeps it in
   Pi's secrets; the remote keeps only a hash of its token.
+- A paired computer signs in to the remote Pi as itself, through Pi Roam's own sign-ins for relays
+  (`RelayedIdentities`), as Radius does. Its sign-ins count only from that computer, show there as "Paired computer", and
+  end when it is revoked. Only the app of the user who paired it can start one: another program or user of that computer
+  that opens its port gets no sign-in. A computer whose plugin is older than 0.8.0 still signs in by an owner link.
 - Only the paired computers can reach ports 80/81/82 (enforced by Tailcat allowlist or Tailscale `WhoIs` peer nodekey
   verification, plus per-client tokens). With Tailscale HTTPS on port 443, access is restricted to your tailnet and
   guarded by Pi Roam's own authentication.
+- Through the gate (81) the paired computers also reach the ports forwarded now, and no others. As with `ssh -L`, any
+  program on a paired computer can open a port forwarded to it.
+- A computer shared as a machine runs its `pi-env agent` with a grant of its own, good for the agent's connections and
+  nothing else, kept in its Pi's data folder (`always-on/agents`). It ends as the computer is revoked.
 - Only owners can change these settings.
 
 ## How it behaves
@@ -74,6 +107,10 @@ it while the desktop app is open. Revoking the computer on the remote Pi disconn
   as an API. An update of Pi Roam may break the entry in the list.
 
 ## Work on it
+
+The server code follows Pi Roam's Radius plugin (`plugins/radius` of `@earendil-works/pi-roam`): a file named as one of
+its files does the same here, except where its head says otherwise. `links-store.ts` and `store.ts` keep the names of the objects that held their data first:
+a stored document belongs to its object's name, so renaming one loses every pairing.
 
 The plugin has no npm dependencies. Pi Roam runs `npm install` for any plugin with a `package.json`, so the development
 one is kept as `package.dev.json`. In a clone, copy it to `package.json` (ignored by git) and `package-lock.dev.json` to

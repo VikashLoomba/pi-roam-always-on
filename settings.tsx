@@ -31,6 +31,7 @@ export const SETTINGS_READ = [
 	"tailscaleHttps",
 	"remotes",
 	"clients",
+	"deletedMachines",
 	"setup",
 	"relaySwitch",
 ] as const;
@@ -739,31 +740,75 @@ function WithCommand({
 
 function Clients({ held, manage }: Parts) {
 	const { t } = useMessages(messages);
+	const { clients, deletedMachines } = held.data;
 	return (
 		<>
 			<RowHeading>{t("clients")}</RowHeading>
 			<RowList>
-				{held.data.clients.map(({ key, name, online }) => (
-					<ValueRow
-						key={key}
-						label={name}
-						description={`${t(online ? "clientOnline" : "clientOffline")} · ${key.slice(0, 20)}…`}
-						control={
-							manage === undefined ? undefined : (
-								<ConfirmPopover
-									trigger={<Button hierarchy="secondary">{t("revoke")}</Button>}
-									title={t("revokeTitle", name)}
-									text={t("revokeText")}
-									act={t("revoke")}
-									onConfirm={async (ctx) => {
-										await manage.revoke({ key }, ctx);
-									}}
-								/>
-							)
-						}
+				{clients.map((client) => (
+					<ClientRow
+						key={client.key}
+						client={client}
+						deleted={deletedMachines.includes(client.key)}
+						manage={manage}
 					/>
 				))}
 			</RowList>
+		</>
+	);
+}
+
+/** A computer let in: its machine added back when it was `deleted` by hand, as the Radius plugin's row, and Revoke. */
+function ClientRow({
+	client: { key, name, online },
+	deleted,
+	manage,
+}: {
+	readonly client: Held["data"]["clients"][number];
+	readonly deleted: boolean;
+	readonly manage: Manage | undefined;
+}) {
+	const { t } = useMessages(messages);
+	// End the action's visit when the sync takes Add away, including any refusal still on its way.
+	const add = deleted ? manage : undefined;
+	const adding = useAction(add);
+	const state = `${t(online ? "clientOnline" : "clientOffline")} · ${key.slice(0, 20)}…`;
+	return (
+		<>
+			<ValueRow
+				label={name}
+				description={deleted ? `${state} · ${t("deletedByHand")}` : state}
+				control={
+					manage === undefined ? undefined : (
+						<Stack direction="row" gap="xxSmall">
+							{add === undefined ? null : (
+								<Button
+									data-always-on-add=""
+									hierarchy="secondary"
+									pending={adding.pending}
+									onClick={() => adding.run((ctx) => add.addMachine({ key }, ctx))}
+								>
+									{t("addBack")}
+								</Button>
+							)}
+							<ConfirmPopover
+								trigger={<Button hierarchy="secondary">{t("revoke")}</Button>}
+								title={t("revokeTitle", name)}
+								text={t("revokeText")}
+								act={t("revoke")}
+								onConfirm={async (ctx) => {
+									await manage.revoke({ key }, ctx);
+								}}
+							/>
+						</Stack>
+					)
+				}
+			/>
+			{adding.error === undefined ? null : (
+				<li>
+					<ErrorLine text={adding.error} />
+				</li>
+			)}
 		</>
 	);
 }

@@ -4,12 +4,17 @@ import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { access, chmod, constants, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
 
 /** Where Homebrew and Go put it: an app started from the Dock has a short PATH. */
 const FOLDERS = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
+
+/** How long it may take to end when asked, and to be gone once killed. */
+const END_MS = 1000;
+const KILLED_MS = 2000;
 
 const VERSION = "0.8.0";
 const RELEASES = "https://github.com/tailscale/tailcat/releases/download";
@@ -87,6 +92,8 @@ export class Tailcat {
 	#timer: NodeJS.Timeout | undefined;
 	#closed = false;
 	#pause = 1000;
+	/** The one before, going. */
+	#ended: Promise<void> = Promise.resolve();
 	readonly #path: string;
 	readonly #args: readonly string[];
 	readonly #log: (line: string) => void;
@@ -103,21 +110,25 @@ export class Tailcat {
 		return this.#child?.pid;
 	}
 
-	/** Ends it now; it starts again. */
+	/** Starts it anew at once, the one before gone first: two of one key can't both connect. */
 	restart(): void {
-		this.#kill("SIGKILL");
+		clearTimeout(this.#timer);
+		const child = this.#child;
+		this.#child = undefined;
+		if (child !== undefined) this.#ended = ended(child, 0);
+		void this.#ended.then(() => {
+			if (!this.#closed && this.#child === undefined) this.#start();
+		});
 	}
 
+	/** Ends it: gone, with its connections, once this answers. */
 	async close(): Promise<void> {
 		this.#closed = true;
 		clearTimeout(this.#timer);
 		const child = this.#child;
-		if (child === undefined) return;
-		const ended = new Promise<void>((resolve) => child.once("exit", () => resolve()));
-		this.#kill("SIGTERM");
-		const late = setTimeout(() => this.#kill("SIGKILL"), 2000);
-		await ended;
-		clearTimeout(late);
+		this.#child = undefined;
+		if (child !== undefined) this.#ended = ended(child, END_MS);
+		await this.#ended;
 	}
 
 	#start(): void {
@@ -146,14 +157,25 @@ export class Tailcat {
 		this.#pause = Date.now() - startedAt > 60_000 ? 1000 : Math.min(this.#pause * 2, 30_000);
 		this.#timer = setTimeout(() => this.#start(), this.#pause);
 	}
+}
 
-	#kill(signal: NodeJS.Signals): void {
-		const pid = this.#child?.pid;
-		if (pid === undefined) return;
+/**
+ * Ends `child`'s process group, gone once this answers: asked to first, which lets it tell the other end what closed,
+ * and killed after `graceMs`, since it lives on while a connection is open. Its shell's exit alone says nothing of it.
+ */
+async function ended({ pid }: ChildProcess, graceMs: number): Promise<void> {
+	if (pid === undefined) return;
+	const signal = (name: NodeJS.Signals | 0): boolean => {
 		try {
-			process.kill(-pid, signal);
+			process.kill(-pid, name);
+			return true;
 		} catch {
-			// Gone already.
+			return false;
 		}
-	}
+	};
+	if (graceMs > 0) signal("SIGTERM");
+	const asked = Date.now();
+	// Bounded: where nothing reaps a killed process, its group never goes.
+	while (Date.now() - asked < graceMs + KILLED_MS && signal(Date.now() - asked < graceMs ? 0 : "SIGKILL"))
+		await sleep(20);
 }

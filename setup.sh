@@ -1,7 +1,7 @@
 #!/bin/sh
 # Standalone curl fallback for setting up an always-on Pi without SSH:
 # installs Pi Roam if missing, takes a running Pi (or starts one), installs the always-on plugin if missing,
-# writes a pairing request for the plugin, and prints the pairing code.
+# lets the other computer in with the plugin's command, and prints the pairing code.
 #
 #   curl -fsSL https://raw.githubusercontent.com/VikashLoomba/pi-roam-always-on/main/setup.sh | sh -s -- --allow <key>
 #
@@ -128,15 +128,13 @@ install_plugin() {
 	p_line=$(pi-roam plugin list --pi "$pi" </dev/null 2>/dev/null | awk -v p="$PLUGIN" '$2 == p { print; exit }')
 	if [ -n "$p_line" ]; then
 		p_ver=$(printf '%s\n' "$p_line" | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)
-		if [ "$relay" = tailscale ]; then
-			case "$p_ver" in
-				'' | 0.1.* | 0.2.* | 0.3.*)
-					say "updating the always-on plugin ($p_ver) from $SOURCE for Tailscale support"
-					pi-roam plugin update "$SOURCE" --pi "$pi" </dev/null >&2 || say "note: plugin update skipped"
-					return
-					;;
-			esac
-		fi
+		case "$p_ver" in
+			'' | 0.[0-7].*)
+				say "updating the always-on plugin${p_ver:+ ($p_ver)} from $SOURCE"
+				pi-roam plugin update "$SOURCE" --pi "$pi" </dev/null >&2 || die "the plugin is too old and didn't update"
+				return
+				;;
+		esac
 		say "using the running always-on plugin${p_ver:+ ($p_ver)}"
 		return
 	fi
@@ -145,19 +143,14 @@ install_plugin() {
 	pi-roam plugin install "$SOURCE" --yes --pi "$pi" </dev/null >&2 || die "the plugin didn't install"
 }
 
+# Runs the plugin's command always-on-pair over the Pi's socket, as pi-roam runs its own, and follows the pairing by its
+# id until it is done: the plugin's ssh.ts has the same.
 pair() {
 	data=$(pi-roam paths --pi "$pi" </dev/null | sed -n 's/^data  *//p')
 	[ -n "$data" ] || die "the Pi's data folder isn't known"
-	dir="$data/always-on"
-	id=$$-$(date +%s)
-	umask 077
-	mkdir -p "$dir"
-	if [ -n "$ts_hostname" ]; then
-		printf '{"id":"%s","relay":"%s","key":"%s","name":"%s","hostname":"%s"}\n' "$id" "$relay" "$allow" "$label" "$ts_hostname" >"$dir/pair-request.new"
-	else
-		printf '{"id":"%s","relay":"%s","key":"%s","name":"%s"}\n' "$id" "$relay" "$allow" "$label" >"$dir/pair-request.new"
-	fi
-	mv "$dir/pair-request.new" "$dir/pair-request.json"
+	# Node comes with every Pi Roam: beside pi-roam, or in the build its installer's link names.
+	node=$(command -v node || true)
+	[ -n "$node" ] || node="$(dirname "$(dirname "$(readlink -f "$(command -v pi-roam)")")")/node/bin/node"
 	if [ "$relay" = tailscale ]; then
 		say "waiting for the plugin (embedded Tailscale node)"
 		limit=300
@@ -165,30 +158,43 @@ pair() {
 		say "waiting for the plugin (it may download tailcat first)"
 		limit=180
 	fi
-	tries=0
-	shown_auth=''
-	while [ ! -f "$dir/pair-answer-$id" ]; do
-		if [ -f "$dir/pair-auth-$id" ]; then
-			auth_url=$(cat "$dir/pair-auth-$id" 2>/dev/null || true)
-			if [ -n "$auth_url" ] && [ "$auth_url" != "$shown_auth" ]; then
-				shown_auth=$auth_url
-				say "open this link to sign this Pi in to Tailscale:"
-				say "$auth_url"
-			fi
-		fi
-		tries=$((tries + 1))
-		if [ "$tries" -ge "$limit" ]; then
-			rm -f "$dir/pair-request.json" "$dir/pair-auth-$id"
-			die "the plugin didn't answer in time; see $(pi-roam paths --pi "$pi" </dev/null | sed -n 's/^log  *//p')"
-		fi
-		sleep 1
-	done
-	answer=$(cat "$dir/pair-answer-$id")
-	rm -f "$dir/pair-answer-$id" "$dir/pair-auth-$id"
-	case "$answer" in
-		"ok "*) code=${answer#ok } ;;
-		*) die "the plugin refused: ${answer#error }" ;;
-	esac
+	code=$(cd "$data" && "$node" -e '
+const [relay, key, name, hostname, limit] = process.argv.slice(1);
+const ask = (command, args) => new Promise((resolve, reject) => {
+	const socket = require("node:net").connect("server.sock");
+	let text = "";
+	socket.setTimeout(30000, () => socket.destroy(new Error("the Pi did not answer")));
+	socket.on("connect", () => socket.write(JSON.stringify({ kind: "command", name: command, args }) + "\n"));
+	socket.on("data", (data) => { text += data; });
+	socket.on("error", reject);
+	socket.on("close", () => {
+		let said = {};
+		try { said = JSON.parse(text); } catch {}
+		if (said.kind === "answer") resolve(said.value);
+		else if (said.kind === "unknown") reject(new Error("the always-on plugin is too old: update it"));
+		else reject(new Error(said.error || "the Pi did not answer"));
+	});
+});
+(async () => {
+	const start = { attempt: require("node:crypto").randomUUID(), relay, key, name: name || "Computer" };
+	if (hostname) start.hostname = hostname;
+	const until = Date.now() + Number(limit) * 1000;
+	let said = await ask("always-on-pair", start);
+	for (let shown; ; ) {
+		const { attempt } = said;
+		if (attempt?.id !== start.attempt) throw new Error("another pairing took its place, or the Pi restarted");
+		if (attempt.authUrl && attempt.authUrl !== shown) {
+			shown = attempt.authUrl;
+			console.error("always-on: open this link to sign this Pi in to Tailscale:\nalways-on: " + shown);
+		}
+		if (attempt.outcome === "done") return console.log(attempt.code);
+		if (attempt.outcome === "failed") throw new Error("the plugin refused: " + attempt.reason);
+		if (Date.now() > until) throw new Error("the plugin did not answer in time");
+		await new Promise((resolve) => setTimeout(resolve, 1000));
+		said = await ask("always-on-status", { attempt: start.attempt });
+	}
+})().catch((error) => { console.error("always-on: " + error.message); process.exit(1); });
+' "$relay" "$allow" "$label" "$ts_hostname" "$limit" </dev/null) || exit 1
 }
 
 start_at_boot() {
